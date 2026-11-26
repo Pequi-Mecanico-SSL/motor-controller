@@ -1,5 +1,7 @@
 build/
+__pycache__/
 *.bin
 *.elf
 *.hex
 *.map
+docs/wiring/*.html

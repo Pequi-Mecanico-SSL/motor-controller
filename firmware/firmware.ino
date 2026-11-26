@@ -1,128 +1,145 @@
-// CAN-controlled FOC motor node. B-G431B-ESC1 + Nanotec DF45L024048-A (8 pp),
-// halls + lowside current sense, velocity mode with foc_current torque.
-// Control plane: classic CAN @ 500k (FDCAN1, RX=PA11 TX=PB9, see PROTOCOL.md).
-// Serial (115200 over ST-LINK) stays available for tuning: T/C/M/D/E commands,
-// S1/S0 toggles a 100 Hz debug stream (format in loop()).
+// CAN-controlled FOC wheel motor node. B-G431B-ESC1 + Nanotec DF45L024048-A
+// (8 pole pairs) with an AS5047 absolute encoder read over SPI on J3; no hall
+// sensors, no serial port. Control plane: classic CAN @ 500k (PROTOCOL.md).
 //
-// Needs -DHAL_OPAMP_MODULE_ENABLED (build_opt.h) — without it current sensing
-// is silently garbage.
+//   hw.h      gate timer, ADCs, op-amps (register level)
+//   as5047.h  encoder frames
+//   foc.h     control interrupt, 25 kHz: observer, velocity PI, current PI, PWM
+//   calib.h   encoder calibration sweep and its flash page
+//   scope.h   capture buffer for tuning
 //
-// Per-board config: MOTOR_ID (or add the MCU UID to uid_table below) and
-// CAN_TERM_DEFAULT (1 on exactly one ESC of the bus — the HAT is the other end).
+// Board identity (motor id, onboard 120R) comes from the config page written
+// by the bootloader (tools/canflash.py set-id), the encoder calibration from the
+// page below it (OP_CALIBRATE): one binary fits all boards.
+// Runs behind the CAN bootloader (../bootloader); needs -DHAL_OPAMP_MODULE_ENABLED
+// (build_opt.h).
 
-#include <SimpleFOC.h>
-#include "hallx.h"
-#include <SimpleFOCDrivers.h>
-#include "encoders/smoothing/SmoothingSensor.h"
+#include "hw.h"
 #include "fdcan_simple.h"
+#include "foc.h"
+#include "calib.h"
 
-#define FW_VERSION 2
-#ifndef MOTOR_ID
-#define MOTOR_ID 0
-#endif
-#ifndef CAN_TERM_DEFAULT
-#define CAN_TERM_DEFAULT 0
-#endif
+#define FW_VERSION 8
 
 // ---- protocol (PROTOCOL.md is the reference) ----
 static const uint16_t ID_ESTOP      = 0x000;
 static const uint16_t ID_SETPOINT   = 0x080;  // 4x int16, 0.01 rad/s
+static const uint16_t ID_FEEDFWD    = 0x081;  // 4x int16, mA added to the velocity loop output
 static const uint16_t ID_CMD_BASE   = 0x100;  // + motor id
-static const uint16_t ID_TLM_BASE   = 0x200;  // + motor id
-static const uint16_t ID_DIAG_BASE  = 0x280;  // + motor id
-static const uint16_t ID_HELLO_BASE = 0x300;  // + motor id
-static const uint16_t ID_GAIN_BASE  = 0x380;  // + motor id
+static const uint16_t ID_TLM_BASE   = 0x200;
+static const uint16_t ID_DIAG_BASE  = 0x280;
+static const uint16_t ID_HELLO_BASE = 0x300;
+static const uint16_t ID_PARAM_BASE = 0x380;
+static const uint16_t ID_CAL_BASE   = 0x400;
+static const uint16_t ID_STAT_BASE  = 0x480;
+static const uint16_t ID_SCOPE_BASE = 0x600;
+static const uint16_t ID_NODE_BASE  = 0x780;
+static const uint16_t ID_BCAST      = 0x7C0;
 
 enum CmdOp : uint8_t {
-  OP_STOP = 0x00,      // target = 0 (stays enabled, brakes to zero)
-  OP_VEL = 0x01,       // f32 rad/s
-  OP_ENABLE = 0x02,
+  OP_STOP = 0x00,       // velocity target 0, stays enabled
+  OP_VEL = 0x01,        // f32 rad/s, velocity mode
+  OP_ENABLE = 0x02,     // also clears a fault / watchdog trip
   OP_DISABLE = 0x03,
-  OP_CURLIM = 0x04,    // f32 A — caps Iq command (PID_velocity.limit)
-  OP_TELEM = 0x05,     // u16 ms, 0 = off
-  OP_TERM = 0x06,      // u8 0/1 — onboard 120R
-  OP_PING = 0x07,      // reply with hello frame
-  OP_WATCHDOG = 0x08,  // u16 ms without any command/setpoint -> disable; 0 = off
-  OP_GAIN = 0x09,      // u8 param idx [+ f32 = set]; replies value on 0x380+id
-  OP_DIAG = 0x0A,      // u16 ms diag frame period, 0 = off
+  OP_CURLIM = 0x04,     // f32 A
+  OP_TELEM = 0x05,      // u16 ms, 0 = off
+  OP_TERM = 0x06,       // u8 0/1, onboard 120R
+  OP_PING = 0x07,
+  OP_WATCHDOG = 0x08,   // u16 ms without a command or setpoint -> disable; 0 = off
+  OP_PARAM = 0x09,      // u8 index [+ f32 = set]; replies the value
+  OP_DIAG = 0x0A,       // u16 ms, 0 = off
+  OP_BOOT = 0x0B,       // "BOOT"
+  OP_CALIBRATE = 0x0C,  // "CAL" = run the encoder calibration, "CLR" = erase it
+  OP_TORQUE = 0x0D,     // f32 A, torque mode
+  OP_OPENLOOP = 0x0E,   // i16 mV, i16 electrical rad/s: voltage vector, no feedback
+  OP_SCOPE = 0x10,      // u8 channels (| 0x80: start on the next target change), u16 skip, u8 probe x channels
+  OP_SCOPE_READ = 0x11, // u16 first word, u16 count
 };
 
-// known boards: MCU UID word0 -> motor id (fill in as boards get flashed;
-// UID is printed on boot). Falls back to MOTOR_ID when absent.
-struct UidEntry { uint32_t uid0; uint8_t id; };
-static const UidEntry uid_table[] = {
-    {0x2D0065, 0},  // ST-LINK serial 066AFF525266555067075243
-    {0x460065, 1},  // ST-LINK serial 066BFF525266555067075648
-    {0x49004E, 2},  // ST-LINK serial 0669FF565382515067184024
-    {0x2E001C, 3},  // ST-LINK serial 066AFF565382515067183929
-};
+// shared with the bootloader: magic word at the start of SRAM1, info block at the end
+// of the bootloader region
+#define BOOT_MAGIC_ADDR (*(volatile uint32_t*)0x20000000)
+#define BOOT_MAGIC_STAY 0xB007CA11u
+static const uint32_t* const BL_INFO = (const uint32_t*)0x08001FF0;
 
-uint8_t motor_id = MOTOR_ID;
-
-BLDCMotor motor = BLDCMotor(8);
-BLDCDriver6PWM driver = BLDCDriver6PWM(A_PHASE_UH, A_PHASE_UL, A_PHASE_VH,
-                                       A_PHASE_VL, A_PHASE_WH, A_PHASE_WL);
-HallSensorX sensor = HallSensorX(A_HALL1, A_HALL2, A_HALL3, 8);
-// serial debug stream (Commander 'S1'/'S0'): 100 Hz samples + every hall edge
-volatile bool stream_on = false;
-struct Trans { uint32_t t; uint8_t state; };
-static const uint16_t RING = 128;
-volatile Trans ring[RING];
-volatile uint16_t ring_w = 0;
-uint16_t ring_r = 0;
-volatile uint32_t ntrans = 0;
-
-static inline void logTrans() {
-  ntrans++;
-  if (!stream_on) return;
-  uint16_t w = ring_w;
-  ring[w].t = micros();
-  ring[w].state = (digitalRead(A_HALL1) << 2) | (digitalRead(A_HALL2) << 1) |
-                  digitalRead(A_HALL3);
-  ring_w = (w + 1) % RING;
+static uint8_t bootloaderVersion() {
+  return BL_INFO[0] == 0x444C4243u ? (uint8_t)BL_INFO[1] : 0;
 }
-void doA() { sensor.handleA(); sensor.noteEdge(); logTrans(); }
-void doB() { sensor.handleB(); sensor.noteEdge(); logTrans(); }
-void doC() { sensor.handleC(); sensor.noteEdge(); logTrans(); }
 
-// halls step 60 deg electrical; foc_current needs a continuous angle
-SmoothingSensor smooth = SmoothingSensor(sensor, motor);
+// config page (format in ../bootloader/canboot.c): magic, 1 | id << 8 | flags << 16, reserved, crc32
+static const uint32_t* const CFG = (const uint32_t*)0x0801F800;
+static const uint8_t ID_UNASSIGNED = 63;
+enum NodeOp : uint8_t { NODE_DISCOVER = 0x06, NODE_SETCFG = 0x07 };
 
-// 3 mOhm shunts, opamp gain -64/7 — board-specific
-LowsideCurrentSense currentSense =
-    LowsideCurrentSense(0.003f, -64.0f / 7.0f, A_OP1_OUT, A_OP2_OUT, A_OP3_OUT);
+uint32_t crc32(const uint8_t* p, size_t n) {
+  uint32_t c = 0xFFFFFFFFu;
+  while (n--) {
+    c ^= *p++;
+    for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & -(c & 1));
+  }
+  return ~c;
+}
 
-Commander command = Commander(Serial);
-void onTarget(char* cmd)  { command.scalar(&motor.target, cmd); }
-void onCurLim(char* cmd)  { command.scalar(&motor.PID_velocity.limit, cmd); }
-void onMotor(char* cmd)   { command.motor(&motor, cmd); }
-void onDisable(char* cmd) { (void)cmd; motor.disable(); Serial.println("disabled"); }
-void onEnable(char* cmd)  { (void)cmd; motor.enable();  Serial.println("enabled"); }
-void onStream(char* cmd)  { stream_on = cmd[0] != '0'; Serial.print("stream="); Serial.println(stream_on); }
+uint8_t motor_id = ID_UNASSIGNED;
+bool can_term = false;
+bool cfg_valid = false;
+uint32_t uid_hash = 0;
+uint8_t disc_part = 3;                // next DISCOVER frame to send, 3 = idle
+uint32_t disc_due = 0;
 
-// OP_GAIN param index -> tunable float (keep in sync with PROTOCOL.md)
-static float* const gain_table[] = {
-    &motor.PID_velocity.P,            // 0
-    &motor.PID_velocity.I,            // 1
-    &motor.PID_velocity.D,            // 2
-    &motor.PID_velocity.output_ramp,  // 3
-    &motor.LPF_velocity.Tf,           // 4
-    &motor.PID_velocity.limit,        // 5 (Iq cap, same as OP_CURLIM)
-    &motor.PID_current_q.P,           // 6
-    &motor.PID_current_q.I,           // 7
-    &motor.LPF_current_q.Tf,          // 8
-    &motor.PID_current_d.P,           // 9
-    &motor.PID_current_d.I,           // 10
-    &motor.LPF_current_d.Tf,          // 11
-};
-static const uint8_t N_GAINS = sizeof(gain_table) / sizeof(gain_table[0]);
-
-uint8_t init_flags = 0;              // bit0 cs_ok, bit1 foc_ok
-uint32_t telem_period_ms = 100;      // 0 = off
-uint32_t diag_period_ms = 0;         // 0 = off
-uint32_t watchdog_ms = 0;            // 0 = off
+bool cs_ok = false;                   // amplifier offsets plausible
+uint32_t telem_period_ms = 100;
+uint32_t diag_period_ms = 0;
+uint32_t watchdog_ms = 0;
 uint32_t last_rx_ms = 0;
 bool watchdog_tripped = false;
+uint16_t rd_next = 0, rd_end = 0;     // capture readout
+uint32_t rd_last = 0;
+
+static void loadConfig() {
+  uint32_t w[4] = {CFG[0], CFG[1], CFG[2], CFG[3]};
+  uint8_t id = (w[1] >> 8) & 0xFF;
+  cfg_valid = w[0] == 0x47464345u && (w[1] & 0xFF) == 1 && id < ID_UNASSIGNED &&
+              crc32((const uint8_t*)w, 12) == w[3];
+  if (cfg_valid) {
+    motor_id = id;
+    can_term = (w[1] >> 16) & 1;
+  }
+}
+
+static bool calRunning() { return cal.stage != CAL_OFF && cal.stage != CAL_DONE; }
+
+static void motorDisable() {
+  if (calRunning()) calStop(CAL_ERR_ABORTED);
+  pwmOutputs(false);
+  ctl.mode = MODE_IDLE;
+  ctl.w_target = 0;
+  ctl.iq_target = 0;
+  ctl.iq_ff = 0;
+}
+
+static void motorEnable() {
+  if (calRunning()) return;
+  watchdog_tripped = false;
+  ctl.fault = FAULT_NONE;
+  if (ctl.mode == MODE_OPENLOOP) motorDisable();
+  if (ctl.mode != MODE_IDLE) return;
+  if (!cs_ok) { ctl.fault = FAULT_CURRENT_SENSE; return; }
+  if (!ctl.enc_present) { ctl.fault = FAULT_ENCODER; return; }
+  if (!calibrated) { ctl.fault = FAULT_NOT_CALIBRATED; return; }
+  ctl.w_target = 0;
+  ctl.iq_target = 0;
+  ctl.iq_ff = 0;
+  ctl.mode = MODE_VELOCITY;
+  pwmOutputs(true);
+}
+
+static void setVelocity(float w) {
+  if (calRunning()) return;
+  if (ctl.mode == MODE_TORQUE) { ctl.iq_ff = 0; ctl.mode = MODE_VELOCITY; }
+  if (w != ctl.w_target) scopeTrigger();
+  ctl.w_target = w;
+}
 
 static int16_t clamp16(float v) {
   if (v > 32767.0f) return 32767;
@@ -130,58 +147,120 @@ static int16_t clamp16(float v) {
   return (int16_t)v;
 }
 
+static uint8_t initFlags() {
+  return (cs_ok ? 1 : 0) | (calibrated ? 2 : 0) | (ctl.enc_present ? 4 : 0);
+}
+
 void sendHello() {
   uint8_t b[8];
   uint32_t uid0 = HAL_GetUIDw0();
   memcpy(&b[0], &uid0, 4);
   b[4] = FW_VERSION;
-  b[5] = init_flags;
+  b[5] = initFlags();
   b[6] = motor_id;
-  b[7] = 0;
+  b[7] = bootloaderVersion();
   canSend(ID_HELLO_BASE + motor_id, b, 8);
 }
 
 void sendTelemetry() {
   uint8_t b[8];
-  int16_t vel = clamp16(motor.shaft_velocity * 100.0f);
-  int16_t tgt = clamp16(motor.target * 100.0f);
-  int16_t iq  = clamp16(motor.current.q * 1000.0f);
+  int16_t vel = clamp16(ctl.w_f * 100.0f);
+  // wheel angle, 1/4096 turn, wraps every 16 turns
+  noInterrupts();
+  uint16_t pos = (uint16_t)((ctl.turns << 12) | (ctl.th_hat >> 20));
+  interrupts();
+  int16_t iq = clamp16(ctl.iq_f * 1000.0f);
   memcpy(&b[0], &vel, 2);
-  memcpy(&b[2], &tgt, 2);
+  memcpy(&b[2], &pos, 2);
   memcpy(&b[4], &iq, 2);
-  b[6] = (motor.enabled ? 1 : 0) | ((init_flags & 0x02) ? 2 : 0) |
-         (watchdog_tripped ? 4 : 0);
-  float uq10 = motor.voltage.q * 10.0f;
-  b[7] = (int8_t)((uq10 > 127.0f) ? 127 : (uq10 < -128.0f) ? -128 : uq10);
+  b[6] = (ctl.mode != MODE_IDLE ? 1 : 0) | (initFlags() == 7 ? 2 : 0) | (watchdog_tripped ? 4 : 0) |
+         (ctl.fault ? 8 : 0) | (ctl.mode == MODE_TORQUE ? 0x10 : 0) | (calRunning() ? 0x20 : 0);
+  b[7] = ctl.fault;
   canSend(ID_TLM_BASE + motor_id, b, 8);
 }
 
-// velocity-PID output + current-loop internals; P/I split is reconstructed
-// offline from the main telemetry (P-term = P*(target-vel), I-term = rest)
 void sendDiag() {
   uint8_t b[8];
-  int16_t iqsp = clamp16(motor.current_sp * 1000.0f);
-  int16_t id   = clamp16(motor.current.d * 1000.0f);
-  int16_t uq   = clamp16(motor.voltage.q * 100.0f);
-  uint16_t ang = (uint16_t)(int32_t)(_normalizeAngle(motor.electrical_angle) *
-                                     (65536.0f / _2PI));
+  int16_t iqsp = clamp16(ctl.iq_ref * 1000.0f);
+  int16_t id = clamp16(ctl.id_f * 1000.0f);
+  int16_t uq = clamp16(ctl.uq_f * 100.0f);
   memcpy(&b[0], &iqsp, 2);
   memcpy(&b[2], &id, 2);
   memcpy(&b[4], &uq, 2);
-  memcpy(&b[6], &ang, 2);
+  b[6] = (uint8_t)constrain(ctl.vbus * 5.0f, 0.0f, 255.0f);
+  b[7] = ctl.ntc_raw >> 4;
   canSend(ID_DIAG_BASE + motor_id, b, 8);
+
+  uint16_t np = ctl.n_parity, nj = ctl.n_jump;
+  uint16_t isr = ctl.isr_max * 100u / 170u;  // 10 ns
+  ctl.isr_max = 0;
+  int16_t ud = clamp16(ctl.ud_f * 100.0f);
+  memcpy(&b[0], &np, 2);
+  memcpy(&b[2], &nj, 2);
+  memcpy(&b[4], &isr, 2);
+  memcpy(&b[6], &ud, 2);
+  canSend(ID_STAT_BASE + motor_id, b, 8);
+}
+
+// stage changes: stage, pass; the end: 0x40, cogging figures, then
+// 0x80 | error, direction, zero, lag, harmonics, residual
+void sendCalReport() {
+  uint8_t b[8] = {};
+  if (cal.stage != CAL_DONE) {
+    b[0] = cal.stage;
+    b[1] = cal.pass;
+  } else {
+    b[0] = 0x40;
+    b[1] = (uint8_t)constrain(cal.cog_rms * 1000.0f, 0.0f, 255.0f);         // mA
+    b[2] = (uint8_t)constrain(cal.friction * 1000.0f, 0.0f, 255.0f);        // mA
+    b[3] = cal.cog_orders;
+    canSend(ID_CAL_BASE + motor_id, b, 8);
+    memset(b, 0, 8);
+    b[0] = 0x80 | cal.error;
+    b[1] = enc_sign < 0 ? 1 : 0;
+    uint16_t zero = enc_zero >> 16;
+    memcpy(&b[2], &zero, 2);
+    b[4] = (int8_t)constrain(cal.lag * 57.29578f, -127.0f, 127.0f);          // deg el
+    b[5] = (uint8_t)constrain(cal.h1 * 57.29578f * 50.0f, 0.0f, 255.0f);     // 0.02 deg mech
+    b[6] = (uint8_t)constrain(cal.h2 * 57.29578f * 50.0f, 0.0f, 255.0f);
+    b[7] = (uint8_t)constrain(cal.residual * 57.29578f * 200.0f, 0.0f, 255.0f);  // 0.005 deg mech
+  }
+  canSend(ID_CAL_BASE + motor_id, b, 8);
+}
+
+void sendScopeStatus() {
+  uint8_t b[8] = {0xFF, 0xFF, scope_state, scope_nch};
+  uint16_t n = scope_n, t = scope_total;
+  memcpy(&b[4], &n, 2);
+  memcpy(&b[6], &t, 2);
+  canSend(ID_SCOPE_BASE + motor_id, b, 8);
+}
+
+static void rebootToBootloader() {
+  motorDisable();
+  BOOT_MAGIC_ADDR = BOOT_MAGIC_STAY;
+  NVIC_SystemReset();
 }
 
 void handleCommand(const CanFrame& f) {
+  float v;
   switch (f.buf[0]) {
-    case OP_STOP: motor.target = 0.0f; break;
+    case OP_STOP: setVelocity(0.0f); break;
     case OP_VEL:
-      if (f.len >= 5) memcpy(&motor.target, &f.buf[1], 4);
+      if (f.len >= 5) { memcpy(&v, &f.buf[1], 4); setVelocity(v); }
       break;
-    case OP_ENABLE:  watchdog_tripped = false; motor.enable(); break;
-    case OP_DISABLE: motor.target = 0.0f; motor.disable(); break;
+    case OP_TORQUE:
+      if (f.len >= 5 && !calRunning() && (ctl.mode == MODE_VELOCITY || ctl.mode == MODE_TORQUE)) {
+        memcpy(&v, &f.buf[1], 4);
+        if (v != ctl.iq_target) scopeTrigger();
+        ctl.iq_target = v;
+        ctl.mode = MODE_TORQUE;
+      }
+      break;
+    case OP_ENABLE: motorEnable(); break;
+    case OP_DISABLE: motorDisable(); break;
     case OP_CURLIM:
-      if (f.len >= 5) memcpy(&motor.PID_velocity.limit, &f.buf[1], 4);
+      if (f.len >= 5) { memcpy(&v, &f.buf[1], 4); params[P_IQ_LIMIT] = constrain(v, 0.0f, 10.0f); }
       break;
     case OP_TELEM:
       if (f.len >= 3) { uint16_t p; memcpy(&p, &f.buf[1], 2); telem_period_ms = p; }
@@ -193,175 +272,197 @@ void handleCommand(const CanFrame& f) {
     case OP_WATCHDOG:
       if (f.len >= 3) { uint16_t w; memcpy(&w, &f.buf[1], 2); watchdog_ms = w; }
       break;
-    case OP_GAIN: {
-      if (f.len < 2 || f.buf[1] >= N_GAINS) break;
-      if (f.len >= 6) memcpy(gain_table[f.buf[1]], &f.buf[2], 4);
-      uint8_t b[5];  // echo current value (also acks a set)
+    case OP_PARAM: {
+      if (f.len < 2 || f.buf[1] >= N_PARAMS) break;
+      if (f.len >= 6) {
+        memcpy(&v, &f.buf[2], 4);
+        if (v == v) {  // not NaN
+          if (f.buf[1] == P_IQ_LIMIT) v = constrain(v, 0.0f, 10.0f);
+          params[f.buf[1]] = v;
+          controlGains();
+          scopeTrigger();
+        }
+      }
+      uint8_t b[5];
       b[0] = f.buf[1];
-      memcpy(&b[1], gain_table[f.buf[1]], 4);
-      canSend(ID_GAIN_BASE + motor_id, b, 5);
+      memcpy(&b[1], &params[f.buf[1]], 4);
+      canSend(ID_PARAM_BASE + motor_id, b, 5);
       break;
     }
     case OP_DIAG:
       if (f.len >= 3) { uint16_t p; memcpy(&p, &f.buf[1], 2); diag_period_ms = p; }
       break;
+    case OP_CALIBRATE:
+      if (f.len >= 4 && memcmp(&f.buf[1], "CAL", 3) == 0) {
+        if (!calRunning()) { calStart(); sendCalReport(); }
+      } else if (f.len >= 4 && memcmp(&f.buf[1], "CLR", 3) == 0 && ctl.mode == MODE_IDLE) {
+        calErase();
+        calLoad();
+        ctl.synced = false;
+      }
+      break;
+    case OP_OPENLOOP:
+      if (f.len >= 5 && !calRunning() && (ctl.mode == MODE_IDLE || ctl.mode == MODE_OPENLOOP) && cs_ok) {
+        int16_t mv, w;
+        memcpy(&mv, &f.buf[1], 2);
+        memcpy(&w, &f.buf[3], 2);
+        ctl.ol_volt = constrain(mv * 0.001f, 0.0f, 3.0f);
+        ctl.ol_step = (int32_t)(w * CTRL_DT * RAD_TO_ANGLE);
+        ctl.fault = FAULT_NONE;
+        ctl.mode = MODE_OPENLOOP;
+        pwmOutputs(true);
+      }
+      break;
+    case OP_SCOPE:
+      if (f.len >= 5 && !calRunning()) {
+        uint16_t d;
+        memcpy(&d, &f.buf[2], 2);
+        scopeArm(f.buf[1] & 0x7F, d, &f.buf[4], f.buf[1] & 0x80);
+      }
+      break;
+    case OP_SCOPE_READ:
+      if (f.len >= 5) {
+        uint16_t s, n;
+        memcpy(&s, &f.buf[1], 2);
+        memcpy(&n, &f.buf[3], 2);
+        sendScopeStatus();
+        rd_next = s;
+        rd_end = min((uint32_t)s + n, (uint32_t)scope_n);
+      }
+      break;
+    case OP_BOOT:
+      if (f.len >= 5 && memcmp(&f.buf[1], "BOOT", 4) == 0 && bootloaderVersion())
+        rebootToBootloader();
+      break;
   }
+}
+
+// DISCOVER: identity in 3 frames after a UID-derived slot (boards sharing an
+// id don't collide); SETCFG for this board: the bootloader does the write
+void handleBroadcast(const CanFrame& f) {
+  if (f.buf[0] == NODE_DISCOVER && f.len >= 2) {
+    uint8_t k[13];
+    memcpy(k, (const void*)UID_BASE, 12);
+    k[12] = f.buf[1];
+    disc_due = millis() + (crc32(k, 13) & 63u) * 4;
+    disc_part = 0;
+  } else if (f.buf[0] == NODE_SETCFG && f.len >= 7 && f.buf[5] <= ID_UNASSIGNED &&
+             bootloaderVersion() >= 2) {
+    uint32_t h;
+    memcpy(&h, &f.buf[1], 4);
+    if (h == uid_hash) rebootToBootloader();
+  }
+}
+
+void serviceDiscover() {
+  if (disc_part >= 3 || (int32_t)(millis() - disc_due) < 0) return;
+  uint8_t b[8] = {NODE_DISCOVER, disc_part};
+  if (disc_part < 2) {
+    memcpy(&b[2], (const uint8_t*)UID_BASE + 6 * disc_part, 6);
+  } else {
+    b[2] = motor_id;
+    b[3] = 0x80 | 1 | (cfg_valid ? 4 : 0) | (can_term ? 8 : 0) |  // bit7: app running
+           (calibrated ? 0x10 : 0);
+    b[4] = bootloaderVersion();
+    b[5] = FW_VERSION;
+  }
+  if (canSend(ID_NODE_BASE + motor_id, b, 8)) disc_part++;
 }
 
 void handleCan() {
   CanFrame f;
   while (canRead(f)) {
+    if (f.id == ID_BCAST) {
+      if (f.len >= 1) handleBroadcast(f);
+      continue;
+    }
     if (f.id == ID_ESTOP) {
-      motor.target = 0.0f;
-      motor.disable();
+      motorDisable();
     } else if (f.id == ID_SETPOINT && f.len >= 2u * (motor_id + 1)) {
       int16_t v;
       memcpy(&v, &f.buf[2 * motor_id], 2);
-      motor.target = v * 0.01f;
+      setVelocity(v * 0.01f);
+    } else if (f.id == ID_FEEDFWD && f.len >= 2u * (motor_id + 1)) {
+      int16_t v;
+      memcpy(&v, &f.buf[2 * motor_id], 2);
+      if (ctl.mode == MODE_VELOCITY && !calRunning()) ctl.iq_ff = v * 0.001f;
     } else if (f.id == ID_CMD_BASE + motor_id) {
-      handleCommand(f);
+      if (f.len >= 1) handleCommand(f);
     }
     last_rx_ms = millis();
   }
 }
 
 void setup() {
-  Serial.begin(115200);
-  analogReadResolution(12);
-  SimpleFOCDebug::enable(&Serial);
-
-  uint32_t uid0 = HAL_GetUIDw0();
-  for (auto& e : uid_table)
-    if (e.uid0 == uid0) motor_id = e.id;
-  Serial.print("uid0=0x"); Serial.print(uid0, HEX);
-  Serial.print(" motor_id="); Serial.println(motor_id);
+  flashSpeed();
+  uid_hash = crc32((const uint8_t*)UID_BASE, 12);
+  loadConfig();
+  calLoad();
 
   // CAN transceiver on (SHDN is active-high), termination per board role
   pinMode(A_CAN_SHDN, OUTPUT);
   digitalWrite(A_CAN_SHDN, LOW);
   pinMode(A_CAN_TERM, OUTPUT);
-  digitalWrite(A_CAN_TERM, CAN_TERM_DEFAULT ? HIGH : LOW);
+  digitalWrite(A_CAN_TERM, can_term ? HIGH : LOW);
+  const uint16_t rx_ids[] = {ID_ESTOP, ID_SETPOINT, ID_FEEDFWD,
+                             (uint16_t)(ID_CMD_BASE + motor_id), ID_BCAST};
+  canInit(20, rx_ids, 5);  // prescaler 20 = 500 kbit
 
-  const uint16_t rx_ids[] = {ID_ESTOP, ID_SETPOINT,
-                             (uint16_t)(ID_CMD_BASE + motor_id)};
-  bool can_ok = canInit(20, rx_ids, 3);  // prescaler 20 = 500 kbit
-  Serial.print("canInit="); Serial.println(can_ok);
+  ctl.off_u = ctl.off_v = ctl.off_w = 2530.0f;
+  ctl.vbus = 20.0f;
+  controlGains();
+  cycleCounterInit();
+  cordicInit();
+  encSpiInit(4);
+  bemfDivider(true);
+  opampInit();
+  pwmInit();
+  adcInit();
+  watchdogInit();
 
-  sensor.init();
-  sensor.enableInterrupts(doA, doB, doC);
-  smooth.phase_correction = -_PI_6;  // hall-specific: half a sector
-  motor.linkSensor(&smooth);
-
-  driver.voltage_power_supply = 22.0f;
-  driver.init();
-  motor.linkDriver(&driver);
-  currentSense.linkDriver(&driver);
-  currentSense.skip_align = true;   // pins/gains verified: align made no changes
-  motor.sensor_direction = Direction::CW;  // measured; skips flaky auto-detect
-
-  motor.controller = MotionControlType::velocity;
-  motor.torque_controller = TorqueControlType::foc_current;
-
-  motor.voltage_limit = 6.0f;
-  motor.velocity_limit = 100.0f;
-  motor.current_limit = 2.0f;
-  motor.voltage_sensor_align = 2.0f;
-
-  // bare-rotor tune 2026-07-04; retune with wheel inertia attached
-  motor.PID_velocity.P = 0.02f;
-  motor.PID_velocity.I = 0.2f;
-  motor.PID_velocity.output_ramp = 100.0f;
-  motor.LPF_velocity.Tf = 0.02f;
-
-  motor.PID_current_q.P = 1.0f;
-  motor.PID_current_q.I = 300.0f;
-  motor.PID_current_d.P = 1.0f;
-  motor.PID_current_d.I = 300.0f;
-  motor.LPF_current_q.Tf = 0.005f;
-  motor.LPF_current_d.Tf = 0.005f;
-
-  motor.init();
-
-  // after init (init resets it to current_limit): windup cap just above
-  // measured breakaway (0.40-0.45 A) — excess integral bursts past target
-  motor.PID_velocity.limit = 0.65f;
-
-  int cs_ok = currentSense.init();
-  motor.linkCurrentSense(&currentSense);
-  Serial.print("currentSense.init="); Serial.println(cs_ok);
-
-  int foc_ok = motor.initFOC();
-  Serial.print("initFOC="); Serial.print(foc_ok);
-  Serial.print(" zero_electric_angle="); Serial.println(motor.zero_electric_angle, 4);
-
-  init_flags = (cs_ok == 1 ? 1 : 0) | (foc_ok == 1 ? 2 : 0);
-  motor.target = 0.0f;
-
-  command.add('T', onTarget, "target rad/s");
-  command.add('C', onCurLim, "Iq cap A");
-  command.add('M', onMotor, "motor cmds");
-  command.add('D', onDisable, "disable");
-  command.add('E', onEnable, "enable");
-  command.add('S', onStream, "debug stream 0/1");
+  // amplifier offsets settle with the gates off
+  uint32_t t0 = millis();
+  while (millis() - t0 < 300) watchdogFeed();
+  cs_ok = ctl.off_u > 2300 && ctl.off_u < 2800 && ctl.off_v > 2300 && ctl.off_v < 2800 &&
+          ctl.off_w > 2300 && ctl.off_w < 2800;
 
   last_rx_ms = millis();
   sendHello();
 }
 
 void loop() {
-  motor.loopFOC();
-  motor.move();
-  command.run();
+  watchdogFeed();
   handleCan();
+  serviceDiscover();
+  if (calService()) sendCalReport();
 
-  if (watchdog_ms && motor.enabled && millis() - last_rx_ms > watchdog_ms) {
-    motor.target = 0.0f;
-    motor.disable();
+  if (watchdog_ms && ctl.mode != MODE_IDLE && !calRunning() && millis() - last_rx_ms > watchdog_ms) {
+    motorDisable();
     watchdog_tripped = true;
   }
 
-  static unsigned long last_tlm = 0;
+  static uint32_t last_tlm = 0;
   if (telem_period_ms && millis() - last_tlm >= telem_period_ms) {
     last_tlm = millis();
     sendTelemetry();
   }
 
-  static unsigned long last_diag = 0;
+  static uint32_t last_diag = 0;
   if (diag_period_ms && millis() - last_diag >= diag_period_ms) {
     last_diag = millis();
     sendDiag();
   }
 
-  if (stream_on) {
-    // S <us> <target> <target> <raw hall vel> <shaft_velocity> <ntrans> <Iq mA> <lib hall vel>, mrad/s
-    static uint32_t last_sample = 0;
-    uint32_t now = micros();
-    if (now - last_sample >= 10000) {
-      last_sample = now;
-      char msg[96];
-      snprintf(msg, sizeof msg, "S %lu %ld %ld %ld %ld %lu %ld %ld", (unsigned long)now,
-               (long)(motor.target * 1000), (long)(motor.target * 1000),
-               (long)(sensor.getVelocity() * 1000), (long)(motor.shaft_velocity * 1000),
-               (unsigned long)ntrans, (long)(motor.current.q * 1000),
-               (long)(sensor.getVelocityLib() * 1000));
-      Serial.println(msg);
+  // capture readout, one frame per 700 us (the host is an MCP2515)
+  if (rd_next < rd_end && micros() - rd_last >= 700) {
+    uint8_t b[8] = {};
+    memcpy(&b[0], &rd_next, 2);
+    uint16_t n = min((uint16_t)3, (uint16_t)(rd_end - rd_next));
+    memcpy(&b[2], &scope_buf[rd_next], 2 * n);
+    if (canSend(ID_SCOPE_BASE + motor_id, b, 8)) {
+      rd_next += n;
+      rd_last = micros();
     }
-    while (ring_r != ring_w) {
-      Trans t = {ring[ring_r].t, ring[ring_r].state};
-      ring_r = (ring_r + 1) % RING;
-      char msg[32];
-      snprintf(msg, sizeof msg, "H %lu %d", (unsigned long)t.t, t.state);
-      Serial.println(msg);
-    }
-    return;
   }
-
-  static unsigned long last_print = 0;
-  if (millis() - last_print >= 500) {
-    last_print = millis();
-    Serial.print("tgt=");  Serial.print(motor.target, 2);
-    Serial.print(" vel="); Serial.print(motor.shaft_velocity, 2);
-    Serial.print(" Iq=");  Serial.print(motor.current.q, 3);
-    Serial.print(" Uq=");  Serial.println(motor.voltage.q, 2);
-  }
+  __WFI();  // until the next interrupt (the control interrupt, at the latest): a cooler board
 }

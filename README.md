@@ -1,53 +1,140 @@
 # motor-controller
 
-Firmware for the wheel motor ESCs of our RoboCup SSL robot: one
+Firmware and tools for the wheel motor ESCs of our RoboCup SSL robot: one
 [B-G431B-ESC1](https://www.st.com/en/evaluation-tools/b-g431b-esc1.html) per
-wheel, running SimpleFOC (velocity loop over FOC current control, hall sensors)
-and commanded over classic CAN by the Raspberry Pi. The Pi side lives in
-`pequi_ssl_el` (`robot_control/can_bridge.py`).
+wheel, an AS5047P magnetic encoder as the only rotor sensor (no hall wires),
+field-oriented control at 25 kHz, commanded over classic CAN by the robot
+computer. The robot side lives in `pequi_ssl_el`
+(`robot_control/can_bridge.py`).
 
-- `firmware/` — Arduino sketch (STM32duino core)
-- `PROTOCOL.md` — CAN IDs, opcodes, telemetry layout
+- `firmware/` — the ESC application, fw 8 (Arduino sketch on the STM32duino
+  core, used only for startup and HAL)
+- `bootloader/` — CAN bootloader: firmware updates and board identity over the bus
+- `tools/` — host tools, Python standard library only, run on the robot computer
+  - `cantui.py` — live console: status line per motor, commands, parameters
+  - `esc.py` — scripted bench tool: calibration, parameters, captures
+  - `canflash.py` — flash over CAN, list the boards on the bus, assign motor ids
+  - `install-escs.sh` — install new boards over SWD, one after the other
+- `PROTOCOL.md` — CAN IDs, opcodes, telemetry, parameters, bootloader protocol
+- `docs/` — encoder wiring drawing and its generator
 
 ## Hardware
 
-- B-G431B-ESC1 (STM32G431CB), 4 boards on one 500 kbit/s bus
-- Nanotec DF45L024048-A BLDC, 8 pole pairs, hall sensors on `A_HALL1/2/3`
-- Bus wiring on J1 (GND, CANL, CANH, 5V). One ESC enables its onboard 120 Ω
-  termination (`CAN_TERM_DEFAULT`), the Pi HAT is the other end.
+- B-G431B-ESC1 (STM32G431CB), 3S–6S battery on the V+/V− pads. The firmware
+  switches off below 7 V and above 30 V. Battery before USB whenever a motor is
+  connected.
+- Nanotec DF45L024048-A, 8 pole pairs. Phases GY = U, BN = V, YE = W, the same
+  on every board, so a positive velocity means the same direction on all wheels.
+- AS5047P breakout reading a magnet on the rotor axis, 5 wires to the ESC:
 
-## Build and flash
+  | Encoder pin | ESC pad | MCU pin |
+  |---|---|---|
+  | CSn | J3 PWM | PA15 |
+  | CLK | J3 TX | PB3 |
+  | MISO | J3 RX | PB4 |
+  | MOSI | J4 3V3 | — |
+  | GND | J3 GND | — |
 
-Dependencies: `arduino-cli`, STM32duino core 2.12, Simple FOC 2.4.0,
-SimpleFOCDrivers 1.0.9, `st-flash` (stlink).
+  MOSI held at 3.3 V powers the encoder and makes every frame an angle read.
+  The breakout also needs three links (JP1 to 3.3 V mode, MOSI to JP1, TEST to
+  GND): follow [the drawing](docs/as5047p_spi_wiring.jpg), which has the
+  multimeter checks too. Never feed 5 V into an encoder wired this way.
+- CAN bus on J1 (GND, CANL, CANH, 5V), 500 kbit/s, classic CAN. J1 5V stays
+  unconnected. Two 120 Ω terminations: the robot computer's MCP2515 board and
+  the onboard one of exactly one ESC (set with the motor id).
+
+On the robot computer:
 
 ```sh
-arduino-cli core install STMicroelectronics:stm32 --additional-urls \
-    https://github.com/stm32duino/BoardManagerFiles/raw/main/package_stmicroelectronics_index.json
-arduino-cli lib install "Simple FOC@2.4.0" "SimpleFOCDrivers@1.0.9"
-
-arduino-cli compile -b "STMicroelectronics:stm32:Disco:pnum=B_G431B_ESC1" \
-    --output-dir firmware/build firmware
-
-st-flash --reset write firmware/build/firmware.ino.bin 0x8000000
-# or copy the .bin onto the DIS_G431CB USB drive
+sudo ip link set can0 up type can bitrate 500000
 ```
 
-`firmware/build_opt.h` adds `-DHAL_OPAMP_MODULE_ENABLED`; without it current
-sensing silently returns garbage.
+## Build
 
-## Per-board config
+Dependencies: `make`, `arduino-cli` with the STM32duino core 2.12.0,
+`arm-none-eabi-gcc` (bootloader), `st-flash` (stlink) for SWD. No Arduino
+libraries.
 
-Each board picks its motor id from `uid_table` in `firmware.ino` (MCU UID,
-printed on the serial console at boot). Unknown boards fall back to `MOTOR_ID`.
-Set `CAN_TERM_DEFAULT 1` on exactly one board of the bus.
+```sh
+arduino-cli core install STMicroelectronics:stm32@2.12.0 --additional-urls \
+    https://github.com/stm32duino/BoardManagerFiles/raw/main/package_stmicroelectronics_index.json
+make        # firmware/build/firmware.ino.hex, bootloader/build/canboot.bin
+```
 
-## Serial console
+One binary fits every board: motor id, termination and calibration are stored
+on the ESC in flash pages that a firmware update leaves alone.
 
-115200 baud on the ST-LINK virtual COM port, SimpleFOC Commander syntax:
-`T<rad/s>` target, `C<A>` Iq cap, `E`/`D` enable/disable, `M...` motor
-commands, `S1`/`S0` toggle a 100 Hz debug stream of velocity, current and hall
-edges.
+## New board (once, over SWD)
 
-Gains changed over CAN or serial are volatile; hardcode tuned values in
-`setup()`.
+With the ESC's ST-LINK half on USB:
+
+```sh
+make install-esc ID=0 TERM=1     # ID 0-3; TERM=1 on exactly one ESC of the bus
+```
+
+It writes the bootloader, the firmware and the config page, makes the board
+boot from flash whatever the BOOT0 pin says, and write-protects the bootloader.
+`tools/install-escs.sh` does the same for a batch: plug a board, answer robot
+and motor id, unplug, next; it keeps a log in `esc_boards.csv`.
+
+The firmware has no serial console; the ST-LINK is only needed for this step.
+
+## Update over CAN
+
+Copy `tools/` and `firmware.ino.hex` to the robot computer. The other ESCs keep
+running while one is flashed (a few seconds).
+
+```sh
+tools/canflash.py scan                               # every board: UID, id, termination, firmware, calibrated
+tools/canflash.py -m 2 flash firmware.ino.hex        # update motor 2
+tools/canflash.py -m 2 --wait flash firmware.ino.hex # firmware dead: run, then power-cycle the ESC
+tools/canflash.py set-id <UID from scan> 1 [--term]  # give a board another id / termination
+```
+
+An interrupted update leaves the ESC in the bootloader, ready for another try.
+A board without an id shows up in `scan` as `--` and stays off ids 0–3 until
+`set-id` assigns one, so swapping or replacing an ESC needs no SWD and no
+rebuild.
+
+## Encoder calibration
+
+Each motor + encoder pair is calibrated once; the ESC refuses to enable
+without it. Wheel off the ground and free to turn, about 22 s:
+
+```sh
+tools/esc.py -m 2 cal
+```
+
+It finds the encoder's direction and electrical zero, the encoder's error over
+a revolution (off-centre magnet) and the motor's cogging torque, and stores
+them on the ESC. Redo it when an ESC moves to another motor, an encoder is
+remounted, a magnet is re-glued or the phase wires change.
+
+## Running and tuning
+
+```sh
+tools/cantui.py                                   # then: all e | 0 v 10 | stop | x (estop) | h (help)
+tools/esc.py -m 2 en v 20 wait 2 v 0 wait 1 dis   # scripted: spin 2 s at 20 rad/s
+tools/esc.py -m 2 p vel_kp=0.3                    # set a parameter (list in PROTOCOL.md)
+tools/esc.py -m 2 en arm w,wref,iq,iqref:4 v 20 wait 0.5 fetch step.csv v 0 wait 0.5 dis
+```
+
+The last line records a velocity step inside the ESC (up to 4 signals at
+25 kHz) and saves it as text columns. Parameters set over CAN are lost on
+reboot: tuned values go into `params` in `firmware/foc.h`.
+
+`cantui.py` shows speed, wheel angle, current, bus voltage, board temperature
+and faults per motor. A fault (encoder, overcurrent, bus voltage) switches the
+motor off until the next enable.
+
+## Firmware map
+
+| File | |
+|---|---|
+| `firmware.ino` | CAN protocol, modes, watchdogs |
+| `foc.h` | control interrupt: encoder → velocity observer → velocity PI → cogging map → current PI → PWM |
+| `calib.h` | calibration run and its flash page |
+| `hw.h` | gate timer, ADCs, op-amps (register level) |
+| `as5047.h` | encoder SPI frames |
+| `scope.h` | capture buffer |
+| `fdcan_simple.h` | FDCAN1 in classic CAN mode |
