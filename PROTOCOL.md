@@ -3,7 +3,7 @@
 Classic CAN 2.0A (11-bit IDs) @ 500 kbit/s. All multi-byte values little-endian.
 Motor ids 0–3 (63 = unassigned board, see "Board identity"). Nodes: host = robot
 computer (Orange Pi 4 Pro or Raspberry Pi 4, MCP2515)
-+ 4× B-G431B-ESC1 (`firmware/`, fw 10: AS5047 encoder on SPI, no halls).
++ 4× B-G431B-ESC1 (`firmware/`, fw 11: AS5047 encoder on SPI, no halls).
 
 | ID | dir | payload |
 |---|---|---|
@@ -75,6 +75,7 @@ wiring.
 | 19 | `zero_ofs` | 0 | added to the electrical zero, ° el: bench test of the angle check |
 | 20 | `i_cont` | 3 | continuous current, A (0–10): where the Iq limit ends up under a lasting load |
 | 21 | `heat_tau` | 10 | time constant of the winding heating estimate, s |
+| 22 | `vbus_min` | 20.4 | battery limit, V (0–30), 6S at 3.4 V per cell: undervoltage fault when the mean bus voltage of the last 5 s is below it, or the bus at any instant below 3.0 / 3.4 of it |
 
 Volatile — back to the firmware defaults on reboot; put tuned values in the firmware.
 
@@ -106,9 +107,12 @@ tells when the limit is lowered.
 
 A fault switches the gates off and stays until ENABLE. Encoder: no valid
 frame for 1 ms (parity, all-ones/all-zeros, or implausible jumps).
-Overcurrent: a phase above 15 A. Under/overvoltage: bus below 7 V / above
-30 V. Angle: see below. Differences of the wheel angle are the low-noise way to get distance
-(odometry) and mean velocity between frames.
+Overcurrent: a phase above 15 A. Undervoltage (the battery is empty): the
+mean bus voltage of the last 5 s below `vbus_min`, so that the dip of an
+acceleration does not count, or the bus at any instant below 3.0 / 3.4 of
+`vbus_min` (18.0 V: 3.0 V per cell). Overvoltage: bus above 30 V. Angle: see below. Differences of the
+wheel angle are the low-noise way to get distance (odometry) and mean
+velocity between frames.
 
 ## Diag (`0x280+id`, dlc 8) and status (`0x480+id`, dlc 8)
 

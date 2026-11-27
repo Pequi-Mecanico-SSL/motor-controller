@@ -20,6 +20,8 @@ static const float BEMF_MIN = 0.7f;              // back-EMF that is enough to j
 static const float ZERR_K = 0.00008f;            // average of the reported angle error: 0.5 s above BEMF_MIN
 static const uint16_t ZERR_MIN_N = 2500;         // cycles above BEMF_MIN before the angle error is reported
 static const uint16_t HEAT_CYCLES = 250;         // control cycles per step of the heating estimate (10 ms)
+static const float VBUS_DIP = 3.0f / 3.4f;        // instant undervoltage limit as a share of vbus_min
+static const uint8_t VBUS_BLOCKS = 10;           // half-second blocks in the bus voltage mean of the battery limit
 static const float HEAT_MARGIN = 4.0f;           // how sharply the Iq limit falls as the estimate nears the continuous level
 
 enum Mode : uint8_t { MODE_IDLE, MODE_VELOCITY, MODE_TORQUE, MODE_OPENLOOP };
@@ -32,7 +34,7 @@ enum Fault : uint8_t {
 enum Param : uint8_t {
   P_VEL_KP, P_VEL_KI, P_ACCEL_MAX, P_REF_HZ, P_IQ_LIMIT, P_OBS_HZ, P_CUR_HZ, P_RES, P_IND,
   P_FLUX, P_T_ADV, P_DTC, P_INERTIA_FF, P_ID_REF, P_DTC_ITH, P_COG_GAIN, P_FLAT, P_DRAIN,
-  P_ANGLE_TRIP, P_ZERO_OFS, P_I_CONT, P_HEAT_TAU, N_PARAMS
+  P_ANGLE_TRIP, P_ZERO_OFS, P_I_CONT, P_HEAT_TAU, P_VBUS_MIN, N_PARAMS
 };
 float params[N_PARAMS] = {
     0.25f,     // velocity P [A per rad/s]
@@ -57,6 +59,7 @@ float params[N_PARAMS] = {
     0.0f,      // added to the electrical zero [deg]: bench test of the angle check
     3.0f,      // continuous current [A]: an Iq limit above it lasts while the windings are cool
     10.0f,     // time constant of the winding heating estimate [s]
+    20.4f,     // battery limit [V], 6S at 3.4 V per cell: undervoltage fault when the 5 s mean of the bus is below
 };
 
 // calibration in use (calib.h owns the flash copy)
@@ -111,6 +114,9 @@ struct Control {
   float i2_sum, heat;
   uint16_t i2_n;
   volatile float iq_lim;
+  // bus voltage mean over the last VBUS_BLOCKS half seconds, valid once vb_count > 0
+  float vb_sum, vb_block[VBUS_BLOCKS], vbus_mean;
+  uint8_t vb_n, vb_i, vb_count;
   // filtered copies for telemetry
   volatile float iq_f, id_f, uq_f, ud_f, w_f;
 };
@@ -256,11 +262,26 @@ extern "C" __attribute__((section(".RamFunc"), noinline)) void ADC1_2_IRQHandler
       if (l2 < peak * peak) lim = l2 > c2 ? sqrtFast(l2) : cont;
     }
     ctl.iq_lim = lim;
+
+    ctl.vb_sum += ctl.vbus;
+    if (++ctl.vb_n >= 50) {
+      ctl.vb_block[ctl.vb_i] = ctl.vb_sum * (1.0f / 50.0f);
+      ctl.vb_i = (ctl.vb_i + 1) % VBUS_BLOCKS;
+      if (ctl.vb_count < VBUS_BLOCKS) ctl.vb_count++;
+      float sum = 0;
+      for (uint8_t k = 0; k < ctl.vb_count; k++) sum += ctl.vb_block[k];
+      ctl.vbus_mean = sum / ctl.vb_count;
+      ctl.vb_sum = 0;
+      ctl.vb_n = 0;
+    }
   }
 
+  // Undervoltage, for the battery's sake: the mean of the last 5 s below vbus_min (3.4 V per cell),
+  // so that the dip of an acceleration does not count; or the bus at any instant below 3.0 V per cell.
   float vbus = ctl.vbus;
   if (mode != MODE_IDLE) {
-    if (vbus < 7.0f) { controlFault(FAULT_UNDERVOLTAGE); mode = MODE_IDLE; }
+    float vmin = params[P_VBUS_MIN];
+    if (vbus < vmin * VBUS_DIP || (ctl.vb_count && ctl.vbus_mean < vmin)) { controlFault(FAULT_UNDERVOLTAGE); mode = MODE_IDLE; }
     else if (vbus > 30.0f) { controlFault(FAULT_OVERVOLTAGE); mode = MODE_IDLE; }
   }
 

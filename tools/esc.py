@@ -32,7 +32,7 @@ import time
 FMT = "=IB3x8s"
 PARAMS = ["vel_kp", "vel_ki", "accel_max", "ref_hz", "iq_limit", "obs_hz", "cur_hz", "res", "ind",
           "flux", "t_adv", "dtc", "inertia_ff", "id_ref", "dtc_ith", "cog_gain", "flat", "drain",
-          "angle_trip", "zero_ofs", "i_cont", "heat_tau"]
+          "angle_trip", "zero_ofs", "i_cont", "heat_tau", "vbus_min"]
 PROBES = ["enc", "mech", "au", "av", "aw", "vbus", "ntc", "e1", "e2", "e3", "el", "isr", "id", "iq",
           "vd", "vq", "w", "wref", "iqref", "idref", "oerr", "wfine", "th", "ccr1", "ialpha", "ibeta",
           "ed", "eq", "eref"]

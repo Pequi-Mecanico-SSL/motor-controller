@@ -7,7 +7,7 @@ field-oriented control at 25 kHz, commanded over classic CAN by the robot
 computer. The robot side lives in `pequi_ssl_el`
 (`robot_control/can_bridge.py`).
 
-- `firmware/` — the ESC application, fw 10 (Arduino sketch on the STM32duino
+- `firmware/` — the ESC application, fw 11 (Arduino sketch on the STM32duino
   core, used only for startup and HAL)
 - `bootloader/` — CAN bootloader: firmware updates and board identity over the bus
 - `tools/` — host tools, Python standard library only, run on the robot computer

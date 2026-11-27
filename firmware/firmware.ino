@@ -19,7 +19,7 @@
 #include "foc.h"
 #include "calib.h"
 
-#define FW_VERSION 10
+#define FW_VERSION 11
 
 // ---- protocol (PROTOCOL.md is the reference) ----
 static const uint16_t ID_ESTOP      = 0x000;
@@ -284,6 +284,7 @@ void handleCommand(const CanFrame& f) {
           if (f.buf[1] == P_ANGLE_TRIP) v = constrain(v, 0.0f, 10.0f);
           if (f.buf[1] == P_I_CONT) v = constrain(v, 0.0f, 10.0f);
           if (f.buf[1] == P_HEAT_TAU) v = constrain(v, 0.0f, 600.0f);
+          if (f.buf[1] == P_VBUS_MIN) v = constrain(v, 0.0f, 30.0f);
           params[f.buf[1]] = v;
           controlGains();
           scopeTrigger();
