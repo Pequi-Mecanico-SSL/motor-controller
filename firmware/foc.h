@@ -15,17 +15,22 @@ static const float ANGLE_TO_RAD = 6.2831853f / 4294967296.0f;
 static const float T_SAMPLE_TO_LATCH = 3.3e-6f;  // current sample (PWM peak) to encoder latch
 static const float T_COG_LEAD = 250e-6f;         // cogging map is read this far ahead (current loop lag)
 static const float W_STILL = 0.5f;               // below this the wheel counts as still [rad/s]
+static const float BEMF_K = 0.004f;              // low-pass of the back-EMF estimate: 10 ms
+static const float BEMF_MIN = 0.7f;              // back-EMF that is enough to judge the electrical zero [V]: 30 rad/s
+static const float ZERR_K = 0.00008f;            // average of the reported angle error: 0.5 s above BEMF_MIN
+static const uint16_t ZERR_MIN_N = 2500;         // cycles above BEMF_MIN before the angle error is reported
 
 enum Mode : uint8_t { MODE_IDLE, MODE_VELOCITY, MODE_TORQUE, MODE_OPENLOOP };
 enum Fault : uint8_t {
   FAULT_NONE, FAULT_ENCODER, FAULT_OVERCURRENT, FAULT_UNDERVOLTAGE, FAULT_OVERVOLTAGE,
-  FAULT_NOT_CALIBRATED, FAULT_CURRENT_SENSE,
+  FAULT_NOT_CALIBRATED, FAULT_CURRENT_SENSE, FAULT_ANGLE,
 };
 
 // tunables, set over CAN (PROTOCOL.md "Parameters")
 enum Param : uint8_t {
   P_VEL_KP, P_VEL_KI, P_ACCEL_MAX, P_REF_HZ, P_IQ_LIMIT, P_OBS_HZ, P_CUR_HZ, P_RES, P_IND,
-  P_FLUX, P_T_ADV, P_DTC, P_INERTIA_FF, P_ID_REF, P_DTC_ITH, P_COG_GAIN, P_FLAT, P_DRAIN, N_PARAMS
+  P_FLUX, P_T_ADV, P_DTC, P_INERTIA_FF, P_ID_REF, P_DTC_ITH, P_COG_GAIN, P_FLAT, P_DRAIN,
+  P_ANGLE_TRIP, P_ZERO_OFS, N_PARAMS
 };
 float params[N_PARAMS] = {
     0.25f,     // velocity P [A per rad/s]
@@ -46,6 +51,8 @@ float params[N_PARAMS] = {
     1.0f,      // cogging compensation, 0 = off
     1.0f,      // 1 = flat-bottom PWM (the lowest leg does not switch), 0 = centred
     1.0f,      // time constant of the integrator drain at standstill [s], 0 = off
+    0.2f,      // reversed torque for this long is an angle fault [s], 0 = no check
+    0.0f,      // added to the electrical zero [deg]: bench test of the angle check
 };
 
 // calibration in use (calib.h owns the flash copy)
@@ -67,6 +74,7 @@ struct Control {
   volatile int32_t ol_step;           // open loop angle step per cycle
   // derived gains
   float obs_kp, obs_ki_dt, cur_kp, cur_ki_dt, ref_w, vel_ki_dt, drain_k;
+  uint32_t zero_ofs, angle_trip;
   // encoder / observer
   uint32_t raw_angle;                 // encoder frame as an angle, no correction
   uint32_t mech;                      // corrected, signed mechanical angle
@@ -87,6 +95,11 @@ struct Control {
   volatile uint16_t ntc_raw, bemf_raw[3];
   uint32_t ol_angle;
   uint8_t prev_mode;
+  // back-EMF in the control frame (low-passed) and what the speed says it should be
+  float bemf_d, bemf_q, bemf_ref;
+  uint32_t angle_bad;                 // consecutive cycles with reversed torque
+  volatile float zerr_d, zerr_q;      // long average of the back-EMF, for the reported angle error
+  volatile uint16_t zerr_n;
   volatile uint8_t fault;
   volatile uint16_t isr_max;
   volatile uint32_t n_isr;
@@ -126,6 +139,8 @@ static void controlGains() {
   ctl.ref_w = 6.2831853f * params[P_REF_HZ];
   ctl.vel_ki_dt = params[P_VEL_KI] * CTRL_DT;
   ctl.drain_k = params[P_DRAIN] > 0 ? CTRL_DT / params[P_DRAIN] : 0.0f;
+  ctl.angle_trip = (uint32_t)(params[P_ANGLE_TRIP] * PWM_HZ);
+  ctl.zero_ofs = (uint32_t)(int64_t)(params[P_ZERO_OFS] * (4294967296.0f / 360.0f));
 }
 
 HOT float clampf(float x, float lim) { return x > lim ? lim : (x < -lim ? -lim : x); }
@@ -201,7 +216,7 @@ extern "C" __attribute__((section(".RamFunc"), noinline)) void ADC1_2_IRQHandler
   ctl.mech = lin;
   float w = ctl.w_hat;
   float w_e = w * POLE_PAIRS;
-  uint32_t el = lin * POLE_PAIRS - enc_zero;
+  uint32_t el = lin * POLE_PAIRS - enc_zero + ctl.zero_ofs;
 
   // ---- currents ----
   float i_u = (a_u - ctl.off_u) * AMP_PER_LSB;
@@ -273,6 +288,8 @@ extern "C" __attribute__((section(".RamFunc"), noinline)) void ADC1_2_IRQHandler
       ctl.a_ref = 0;
       ctl.vel_int = 0;
       ctl.int_d = ctl.int_q = 0;
+      ctl.bemf_d = ctl.bemf_q = ctl.bemf_ref = 0;
+      ctl.angle_bad = 0;
     }
     // currents in the rotor frame at the instant they were sampled
     sincos32(el - (uint32_t)(int32_t)(w_e * (T_SAMPLE_TO_LATCH * RAD_TO_ANGLE)), s, c);
@@ -339,6 +356,29 @@ extern "C" __attribute__((section(".RamFunc"), noinline)) void ADC1_2_IRQHandler
     }
     vd = ud;
     vq = uq;
+
+    // back-EMF as this frame sees it. With the right electrical zero it lies on q with the
+    // sign of the speed; a zero that is off by x turns it by x towards d
+    float R = params[P_RES];
+    ctl.bemf_d += BEMF_K * (ud - R * id + w_e * L * iq - ctl.bemf_d);
+    ctl.bemf_q += BEMF_K * (uq - R * iq - w_e * L * id - ctl.bemf_q);
+    ctl.bemf_ref += BEMF_K * (w_e * params[P_FLUX] - ctl.bemf_ref);
+    float e_ref = ctl.bemf_ref, e_d = ctl.bemf_d, e_q = ctl.bemf_q;
+    if (e_ref < 0) { e_ref = -e_ref; e_d = -e_d; e_q = -e_q; }
+    bool reversed = false;
+    if (e_ref > BEMF_MIN) {
+      ctl.zerr_d += ZERR_K * (e_d - ctl.zerr_d);
+      ctl.zerr_q += ZERR_K * (e_q - ctl.zerr_q);
+      if (ctl.zerr_n < 65535) ctl.zerr_n = ctl.zerr_n + 1;
+      // more than 120 deg off: torque works against its command, the wheel runs away
+      reversed = e_q < -0.5f * e_ref;
+    }
+    if (reversed && ctl.angle_trip) {
+      if (++ctl.angle_bad >= ctl.angle_trip) controlFault(FAULT_ANGLE);
+    } else {
+      ctl.angle_bad = 0;
+    }
+
     el_v = el + (uint32_t)(int32_t)(w_e * (params[P_T_ADV] * RAD_TO_ANGLE));
     drive = true;
     sincos32(el_v, s, c);
@@ -418,6 +458,9 @@ extern "C" __attribute__((section(".RamFunc"), noinline)) void ADC1_2_IRQHandler
   probe[23] = TIM1->CCR1;
   probe[24] = (int16_t)(i_alpha * 1000.0f);
   probe[25] = (int16_t)(i_beta * 1000.0f);
+  probe[26] = (int16_t)(ctl.bemf_d * 1000.0f);
+  probe[27] = (int16_t)(ctl.bemf_q * 1000.0f);
+  probe[28] = (int16_t)(ctl.bemf_ref * 1000.0f);
   uint32_t dt = DWT->CYCCNT - t0;
   probe[11] = dt;
   if (dt > ctl.isr_max) ctl.isr_max = dt;

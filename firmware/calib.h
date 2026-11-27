@@ -48,6 +48,8 @@ static bool calLoad() {
     memset(enc_lut, 0, sizeof enc_lut);
     memset(cog_map, 0, sizeof cog_map);
   }
+  ctl.zerr_n = 0;  // the reported angle error belongs to the calibration in use
+  ctl.zerr_d = ctl.zerr_q = 0;
   return calibrated;
 }
 

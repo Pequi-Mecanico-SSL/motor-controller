@@ -3,7 +3,7 @@
 Classic CAN 2.0A (11-bit IDs) @ 500 kbit/s. All multi-byte values little-endian.
 Motor ids 0–3 (63 = unassigned board, see "Board identity"). Nodes: host = robot
 computer (Orange Pi 4 Pro or Raspberry Pi 4, MCP2515)
-+ 4× B-G431B-ESC1 (`firmware/`, fw 8: AS5047 encoder on SPI, no halls).
++ 4× B-G431B-ESC1 (`firmware/`, fw 9: AS5047 encoder on SPI, no halls).
 
 | ID | dir | payload |
 |---|---|---|
@@ -71,6 +71,8 @@ wiring.
 | 15 | `cog_gain` | 1 | cogging compensation, 0 = off |
 | 16 | `flat` | 1 | 1 = flat-bottom PWM (the lowest leg does not switch: cool board), 0 = centred |
 | 17 | `drain` | 1 | velocity integrator drain at standstill (target 0, wheel below 0.5 rad/s), time constant in s; 0 = off |
+| 18 | `angle_trip` | 0.2 | reversed torque for this long raises the angle fault, s (0–10); 0 = no check |
+| 19 | `zero_ofs` | 0 | added to the electrical zero, ° el: bench test of the angle check |
 
 Volatile — back to the firmware defaults on reboot; put tuned values in the firmware.
 
@@ -89,12 +91,12 @@ mode feeds the target straight to the Iq limit.
 | 2–3 | uint16 wheel angle, wraps every 16 turns | 1/4096 turn |
 | 4–5 | int16 Iq (measured, 80 Hz low-pass) | 1 mA |
 | 6 | u8 flags | bit0 enabled, bit1 ready (current sense + encoder + calibration), bit2 watchdog tripped, bit3 fault, bit4 torque mode, bit5 calibrating |
-| 7 | u8 fault | 0 none, 1 encoder, 2 overcurrent, 3 undervoltage, 4 overvoltage, 5 not calibrated, 6 current sense |
+| 7 | u8 fault | 0 none, 1 encoder, 2 overcurrent, 3 undervoltage, 4 overvoltage, 5 not calibrated, 6 current sense, 7 angle |
 
 A fault switches the gates off and stays until ENABLE. Encoder: no valid
 frame for 1 ms (parity, all-ones/all-zeros, or implausible jumps).
 Overcurrent: a phase above 15 A. Under/overvoltage: bus below 7 V / above
-30 V. Differences of the wheel angle are the low-noise way to get distance
+30 V. Angle: see below. Differences of the wheel angle are the low-noise way to get distance
 (odometry) and mean velocity between frames.
 
 ## Diag (`0x280+id`, dlc 8) and status (`0x480+id`, dlc 8)
@@ -111,8 +113,22 @@ Overcurrent: a phase above 15 A. Under/overvoltage: bus below 7 V / above
 |---|---|---|
 | 0–1 | u16 encoder frames with bad parity (since boot) | |
 | 2–3 | u16 encoder frames rejected as jumps | |
-| 4–5 | u16 longest control interrupt since the last status frame | 10 ns |
+| 4 | u8 longest control interrupt since the last status frame | 0.25 µs |
+| 5 | int8 error of the electrical zero, −128 = not measured yet | 2° el |
 | 6–7 | int16 Ud | 10 mV |
+
+**Angle check.** While the motor is driven, the firmware works out the
+back-EMF in its own dq frame (voltage − R·i − ωL·i, 10 ms low-pass). With
+the right electrical zero it lies on q with the sign of the speed; a zero
+that is off by x turns it by x towards d. Used only above 0.7 V of back-EMF
+(30 rad/s at the wheel), where the voltage errors of the power stage are
+small against it.
+- Status byte 5 is that angle, averaged over the last 0.5 s spent above
+  30 rad/s since boot or the last calibration. It should stay within about
+  ±10°; a stale calibration (motor opened, magnet moved) shows here.
+- Fault 7: the back-EMF's q part is reversed by more than half its size
+  (zero more than 120° off: torque works against its command and the wheel
+  runs away) for `angle_trip` without a break. Recalibrate.
 
 ## Parameter value (`0x380+id`, dlc 5)
 
@@ -169,7 +185,8 @@ electrical angle of the applied voltage, 11 `isr` interrupt time (CPU
 cycles), 12–13 `id iq` mA, 14–15 `vd vq` mV, 16 `w` observer velocity
 (0.01 rad/s), 17 `wref` reference velocity, 18–19 `iqref idref` mA, 20 `oerr`
 observer error (1/16 count), 21 `wfine` velocity (0.001 rad/s, wraps), 22 `th`
-observer angle, 23 `ccr1` phase U compare value, 24–25 `ialpha ibeta` mA.
+observer angle, 23 `ccr1` phase U compare value, 24–25 `ialpha ibeta` mA, 26–28 `ed eq eref`
+back-EMF of the angle check on d and q and its expected size, mV.
 
 ## Bootloader (`bootloader/`, flashed with `tools/canflash.py`)
 

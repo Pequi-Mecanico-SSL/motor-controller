@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bench tool for the ESC firmware (fw >= 8): parameters, modes, calibration, captures.
+"""Bench tool for the ESC firmware (fw >= 9): parameters, modes, calibration, captures.
 Stdlib only, runs on the robot computer.
 
 Actions run in order:
@@ -31,11 +31,13 @@ import time
 
 FMT = "=IB3x8s"
 PARAMS = ["vel_kp", "vel_ki", "accel_max", "ref_hz", "iq_limit", "obs_hz", "cur_hz", "res", "ind",
-          "flux", "t_adv", "dtc", "inertia_ff", "id_ref", "dtc_ith", "cog_gain", "flat", "drain"]
+          "flux", "t_adv", "dtc", "inertia_ff", "id_ref", "dtc_ith", "cog_gain", "flat", "drain",
+          "angle_trip", "zero_ofs"]
 PROBES = ["enc", "mech", "au", "av", "aw", "vbus", "ntc", "e1", "e2", "e3", "el", "isr", "id", "iq",
-          "vd", "vq", "w", "wref", "iqref", "idref", "oerr", "wfine", "th", "ccr1", "ialpha", "ibeta"]
+          "vd", "vq", "w", "wref", "iqref", "idref", "oerr", "wfine", "th", "ccr1", "ialpha", "ibeta",
+          "ed", "eq", "eref"]
 FAULTS = ["none", "encoder", "overcurrent", "undervoltage", "overvoltage", "not calibrated",
-          "current sense"]
+          "current sense", "angle (reversed torque: calibrate)"]
 CAL_STAGES = ["off", "spin up", "settle fwd", "measure fwd", "reverse", "settle rev", "measure rev",
               "spin down", "cogging settle fwd", "cogging fwd", "cogging settle rev", "cogging rev", "done"]
 CAL_ERRORS = ["ok", "no encoder", "rotor did not move", "encoder/field ratio is not the pole pairs",
@@ -109,8 +111,10 @@ class Esc:
             iqsp, idm, uq, vbus, ntc = struct.unpack("<hhhBB", d)
             return f"  diag iq_ref={iqsp / 1000:.3f} id={idm / 1000:.3f} uq={uq / 100:.2f} vbus={vbus / 5:.1f} temp={ntc_celsius(ntc):.0f}C"
         if base == 0x480 and len(d) == 8:
-            par, jump, isr, ud = struct.unpack("<HHHh", d)
-            return f"  stat parity_errors={par} jumps={jump} isr_max={isr / 100:.2f}us ud={ud / 100:.2f}"
+            par, jump, isr, zerr, ud = struct.unpack("<HHBbh", d)
+            angle = "--" if zerr == -128 else f"{zerr * 2:+d}deg"
+            return (f"  stat parity_errors={par} jumps={jump} isr_max={isr / 4:.2f}us angle_err={angle} "
+                    f"ud={ud / 100:.2f}")
         if base == 0x300 and len(d) == 8:
             uid0, fw, fl, mid, bl = struct.unpack("<IBBBB", d)
             return (f"hello: motor {mid} fw {fw} bl v{bl} uid0 0x{uid0:08x} current-sense "

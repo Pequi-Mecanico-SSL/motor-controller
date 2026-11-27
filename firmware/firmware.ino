@@ -19,7 +19,7 @@
 #include "foc.h"
 #include "calib.h"
 
-#define FW_VERSION 8
+#define FW_VERSION 9
 
 // ---- protocol (PROTOCOL.md is the reference) ----
 static const uint16_t ID_ESTOP      = 0x000;
@@ -192,12 +192,14 @@ void sendDiag() {
   canSend(ID_DIAG_BASE + motor_id, b, 8);
 
   uint16_t np = ctl.n_parity, nj = ctl.n_jump;
-  uint16_t isr = ctl.isr_max * 100u / 170u;  // 10 ns
+  uint32_t isr = ctl.isr_max * 2u / 85u;  // 0.25 us
   ctl.isr_max = 0;
   int16_t ud = clamp16(ctl.ud_f * 100.0f);
   memcpy(&b[0], &np, 2);
   memcpy(&b[2], &nj, 2);
-  memcpy(&b[4], &isr, 2);
+  b[4] = isr > 255 ? 255 : isr;
+  // error of the electrical zero in 2 deg, from the back-EMF; -128 until the wheel has run
+  b[5] = ctl.zerr_n < ZERR_MIN_N ? 0x80 : (uint8_t)(int8_t)lroundf(atan2f(ctl.zerr_d, ctl.zerr_q) * (90.0f / 3.14159265f));
   memcpy(&b[6], &ud, 2);
   canSend(ID_STAT_BASE + motor_id, b, 8);
 }
@@ -278,6 +280,7 @@ void handleCommand(const CanFrame& f) {
         memcpy(&v, &f.buf[2], 4);
         if (v == v) {  // not NaN
           if (f.buf[1] == P_IQ_LIMIT) v = constrain(v, 0.0f, 10.0f);
+          if (f.buf[1] == P_ANGLE_TRIP) v = constrain(v, 0.0f, 10.0f);
           params[f.buf[1]] = v;
           controlGains();
           scopeTrigger();

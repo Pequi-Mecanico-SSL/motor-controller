@@ -60,7 +60,7 @@ telem = {}   # id -> (vel, pos, iq_mA, flags, fault, t_rx)
 diag = {}    # id -> (iqsp_mA, id_mA, uq_10mV, vbus_0.2V, ntc, t_rx)
 diag_user = set()  # motors whose diag period the user set
 diag_asked = {}    # id -> time of our last diag request
-stat = {}    # id -> (parity errors, rejected frames)
+stat = {}    # id -> (parity errors, rejected frames, isr max, angle error / 2 deg)
 bl_seen = {}  # id -> t_rx of the last bootloader frame
 buf = ""
 
@@ -94,6 +94,8 @@ def motor_line(i):
         line += (f"  ref{d[0]/1000:+.2f} Id{d[1]/1000:+.2f} Uq{d[2]/100:+.2f} {d[3]/5:.1f}V"
                  f" {temp:.0f}C{' HOT' if temp >= TEMP_WARN_C else ''}")
         st = stat.get(i)
+        if st and st[3] != -128:
+            line += f" zero{st[3] * 2:+d}deg"
         if st and (st[0] or st[1]):
             line += f" enc errors {st[0]}/{st[1]}"
     if age > 1.0:
@@ -234,7 +236,7 @@ def handle_frame(raw):
     elif ID_DIAG <= can_id < ID_DIAG + N_MOTORS and dlc >= 8:
         diag[can_id - ID_DIAG] = (*struct.unpack("<hhhBB", data), time.monotonic())
     elif ID_STAT <= can_id < ID_STAT + N_MOTORS and dlc >= 8:
-        stat[can_id - ID_STAT] = struct.unpack_from("<HH", data)
+        stat[can_id - ID_STAT] = struct.unpack_from("<HHBb", data)
     elif ID_PARAM <= can_id < ID_PARAM + N_MOTORS and dlc >= 5:
         p, val = struct.unpack("<Bf", data[:5])
         scroll(f"** m{can_id - ID_PARAM} {PARAMS[p] if p < len(PARAMS) else p} = {val:g}")

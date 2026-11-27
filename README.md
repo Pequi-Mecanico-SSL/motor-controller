@@ -7,7 +7,7 @@ field-oriented control at 25 kHz, commanded over classic CAN by the robot
 computer. The robot side lives in `pequi_ssl_el`
 (`robot_control/can_bridge.py`).
 
-- `firmware/` — the ESC application, fw 8 (Arduino sketch on the STM32duino
+- `firmware/` — the ESC application, fw 9 (Arduino sketch on the STM32duino
   core, used only for startup and HAL)
 - `bootloader/` — CAN bootloader: firmware updates and board identity over the bus
 - `tools/` — host tools, Python standard library only, run on the robot computer
@@ -15,6 +15,7 @@ computer. The robot side lives in `pequi_ssl_el`
   - `esc.py` — scripted bench tool: calibration, parameters, captures
   - `canflash.py` — flash over CAN, list the boards on the bus, assign motor ids
   - `install-escs.sh` — install new boards over SWD, one after the other
+  - `robotstat.sh` — battery and ESC state of a robot over ssh, safe while its stack runs
 - `PROTOCOL.md` — CAN IDs, opcodes, telemetry, parameters, bootloader protocol
 - `docs/` — encoder wiring drawing and its generator
 
@@ -110,6 +111,14 @@ a revolution (off-centre magnet) and the motor's cogging torque, and stores
 them on the ESC. Redo it when an ESC moves to another motor, an encoder is
 remounted, a magnet is re-glued or the phase wires change.
 
+A calibration that no longer matches its motor is not harmless: with the
+electrical zero more than 90° off, the torque works backwards and the wheel
+runs away from its command. The firmware checks this while the wheel turns
+faster than 30 rad/s (PROTOCOL.md "Angle check"): it reports the error of the
+zero in the status frame (`cantui.py` shows it, `can_bridge` publishes it on
+`/diagnostics`) and switches the motor off with the fault `angle` when the
+torque is reversed. A reading that stays beyond about ±10° means: calibrate.
+
 ## Running and tuning
 
 ```sh
@@ -124,8 +133,8 @@ The last line records a velocity step inside the ESC (up to 4 signals at
 reboot: tuned values go into `params` in `firmware/foc.h`.
 
 `cantui.py` shows speed, wheel angle, current, bus voltage, board temperature
-and faults per motor. A fault (encoder, overcurrent, bus voltage) switches the
-motor off until the next enable.
+and faults per motor. A fault (encoder, overcurrent, bus voltage, angle)
+switches the motor off until the next enable.
 
 ## Firmware map
 
