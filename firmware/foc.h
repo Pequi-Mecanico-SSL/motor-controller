@@ -19,6 +19,8 @@ static const float BEMF_K = 0.004f;              // low-pass of the back-EMF est
 static const float BEMF_MIN = 0.7f;              // back-EMF that is enough to judge the electrical zero [V]: 30 rad/s
 static const float ZERR_K = 0.00008f;            // average of the reported angle error: 0.5 s above BEMF_MIN
 static const uint16_t ZERR_MIN_N = 2500;         // cycles above BEMF_MIN before the angle error is reported
+static const uint16_t HEAT_CYCLES = 250;         // control cycles per step of the heating estimate (10 ms)
+static const float HEAT_MARGIN = 4.0f;           // how sharply the Iq limit falls as the estimate nears the continuous level
 
 enum Mode : uint8_t { MODE_IDLE, MODE_VELOCITY, MODE_TORQUE, MODE_OPENLOOP };
 enum Fault : uint8_t {
@@ -30,7 +32,7 @@ enum Fault : uint8_t {
 enum Param : uint8_t {
   P_VEL_KP, P_VEL_KI, P_ACCEL_MAX, P_REF_HZ, P_IQ_LIMIT, P_OBS_HZ, P_CUR_HZ, P_RES, P_IND,
   P_FLUX, P_T_ADV, P_DTC, P_INERTIA_FF, P_ID_REF, P_DTC_ITH, P_COG_GAIN, P_FLAT, P_DRAIN,
-  P_ANGLE_TRIP, P_ZERO_OFS, N_PARAMS
+  P_ANGLE_TRIP, P_ZERO_OFS, P_I_CONT, P_HEAT_TAU, N_PARAMS
 };
 float params[N_PARAMS] = {
     0.25f,     // velocity P [A per rad/s]
@@ -53,6 +55,8 @@ float params[N_PARAMS] = {
     1.0f,      // time constant of the integrator drain at standstill [s], 0 = off
     0.2f,      // reversed torque for this long is an angle fault [s], 0 = no check
     0.0f,      // added to the electrical zero [deg]: bench test of the angle check
+    3.0f,      // continuous current [A]: an Iq limit above it lasts while the windings are cool
+    10.0f,     // time constant of the winding heating estimate [s]
 };
 
 // calibration in use (calib.h owns the flash copy)
@@ -103,6 +107,10 @@ struct Control {
   volatile uint8_t fault;
   volatile uint16_t isr_max;
   volatile uint32_t n_isr;
+  // winding heating: mean square phase current over heat_tau [A^2], and the Iq limit it leaves
+  float i2_sum, heat;
+  uint16_t i2_n;
+  volatile float iq_lim;
   // filtered copies for telemetry
   volatile float iq_f, id_f, uq_f, ud_f, w_f;
 };
@@ -233,6 +241,23 @@ extern "C" __attribute__((section(".RamFunc"), noinline)) void ADC1_2_IRQHandler
   float i_alpha = (2.0f * i_u - i_v - i_w) * (1.0f / 3.0f);
   float i_beta = (i_v - i_w) * 0.57735027f;
 
+  // The windings heat with the square of the current. Its mean over their thermal time constant
+  // may not pass the continuous current's: the Iq limit falls from iq_limit to i_cont as it gets there.
+  if (mode != MODE_IDLE) ctl.i2_sum += i_alpha * i_alpha + i_beta * i_beta;
+  if (++ctl.i2_n >= HEAT_CYCLES) {
+    float tau = params[P_HEAT_TAU];
+    float k = tau > HEAT_CYCLES * CTRL_DT ? HEAT_CYCLES * CTRL_DT / tau : 1.0f;
+    ctl.heat += k * (ctl.i2_sum * (1.0f / HEAT_CYCLES) - ctl.heat);
+    ctl.i2_sum = 0;
+    ctl.i2_n = 0;
+    float peak = params[P_IQ_LIMIT], cont = params[P_I_CONT], lim = peak;
+    if (peak > cont) {
+      float c2 = cont * cont, l2 = c2 + HEAT_MARGIN * (c2 - ctl.heat);
+      if (l2 < peak * peak) lim = l2 > c2 ? sqrtFast(l2) : cont;
+    }
+    ctl.iq_lim = lim;
+  }
+
   float vbus = ctl.vbus;
   if (mode != MODE_IDLE) {
     if (vbus < 7.0f) { controlFault(FAULT_UNDERVOLTAGE); mode = MODE_IDLE; }
@@ -298,7 +323,7 @@ extern "C" __attribute__((section(".RamFunc"), noinline)) void ADC1_2_IRQHandler
     ctl.id = id;
     ctl.iq = iq;
 
-    float iq_lim = params[P_IQ_LIMIT];
+    float iq_lim = ctl.iq_lim < params[P_IQ_LIMIT] ? ctl.iq_lim : params[P_IQ_LIMIT];
     float iq_ref;
     uint32_t cog_pos = lin + (uint32_t)(int32_t)(w * (T_COG_LEAD * RAD_TO_ANGLE));
     uint32_t ci = cog_pos >> 23;

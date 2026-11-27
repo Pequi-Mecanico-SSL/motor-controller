@@ -32,7 +32,7 @@ import time
 FMT = "=IB3x8s"
 PARAMS = ["vel_kp", "vel_ki", "accel_max", "ref_hz", "iq_limit", "obs_hz", "cur_hz", "res", "ind",
           "flux", "t_adv", "dtc", "inertia_ff", "id_ref", "dtc_ith", "cog_gain", "flat", "drain",
-          "angle_trip", "zero_ofs"]
+          "angle_trip", "zero_ofs", "i_cont", "heat_tau"]
 PROBES = ["enc", "mech", "au", "av", "aw", "vbus", "ntc", "e1", "e2", "e3", "el", "isr", "id", "iq",
           "vd", "vq", "w", "wref", "iqref", "idref", "oerr", "wfine", "th", "ccr1", "ialpha", "ibeta",
           "ed", "eq", "eref"]
@@ -103,7 +103,7 @@ class Esc:
         """telemetry / diag / status / hello frame -> text"""
         if base == 0x200 and len(d) == 8:
             vel, pos, iq, flags, fault = struct.unpack("<hHhBB", d)
-            names = ["enabled", "ready", "WATCHDOG", "FAULT", "torque", "calibrating"]
+            names = ["enabled", "ready", "WATCHDOG", "FAULT", "torque", "calibrating", "limit lowered"]
             fl = ",".join(n for i, n in enumerate(names) if flags >> i & 1)
             f = f" fault={FAULTS[fault] if fault < len(FAULTS) else fault}" if fault else ""
             return f"vel={vel / 100:8.2f} pos={pos / 4096:7.3f} iq={iq / 1000:7.3f} [{fl}]{f}"

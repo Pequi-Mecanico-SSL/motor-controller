@@ -3,7 +3,7 @@
 Classic CAN 2.0A (11-bit IDs) @ 500 kbit/s. All multi-byte values little-endian.
 Motor ids 0–3 (63 = unassigned board, see "Board identity"). Nodes: host = robot
 computer (Orange Pi 4 Pro or Raspberry Pi 4, MCP2515)
-+ 4× B-G431B-ESC1 (`firmware/`, fw 9: AS5047 encoder on SPI, no halls).
++ 4× B-G431B-ESC1 (`firmware/`, fw 10: AS5047 encoder on SPI, no halls).
 
 | ID | dir | payload |
 |---|---|---|
@@ -35,7 +35,7 @@ wiring.
 | `0x01` | VEL | f32 rad/s at bytes 1–4; selects velocity mode |
 | `0x02` | ENABLE | — velocity mode, target 0; clears a fault and a watchdog trip. Refused (fault set) without calibration, encoder or current sense |
 | `0x03` | DISABLE | — gates off (freewheel); aborts a calibration |
-| `0x04` | CURLIM | f32 A — Iq limit (parameter 4) |
+| `0x04` | CURLIM | f32 A — peak Iq limit (parameter 4) |
 | `0x05` | TELEM | u16 ms telemetry period, 0 = off |
 | `0x06` | TERM | u8 0/1 — onboard 120 Ω termination |
 | `0x07` | PING | — → motor replies with hello frame |
@@ -57,7 +57,7 @@ wiring.
 | 1 | `vel_ki` | 4 | velocity I, A per rad |
 | 2 | `accel_max` | 2000 | acceleration limit of the velocity reference, rad/s² |
 | 3 | `ref_hz` | 30 | bandwidth of the reference filter, Hz; 0 = setpoints applied as steps |
-| 4 | `iq_limit` | 3 | Iq limit, A (0–10) |
+| 4 | `iq_limit` | 3 | peak Iq limit, A (0–10); above `i_cont` it lasts while the windings are cool (below) |
 | 5 | `obs_hz` | 200 | velocity observer bandwidth, Hz |
 | 6 | `cur_hz` | 1000 | current loop bandwidth, Hz (gains follow from `res`, `ind`) |
 | 7 | `res` | 0.305 | phase resistance, Ω |
@@ -73,6 +73,8 @@ wiring.
 | 17 | `drain` | 1 | velocity integrator drain at standstill (target 0, wheel below 0.5 rad/s), time constant in s; 0 = off |
 | 18 | `angle_trip` | 0.2 | reversed torque for this long raises the angle fault, s (0–10); 0 = no check |
 | 19 | `zero_ofs` | 0 | added to the electrical zero, ° el: bench test of the angle check |
+| 20 | `i_cont` | 3 | continuous current, A (0–10): where the Iq limit ends up under a lasting load |
+| 21 | `heat_tau` | 10 | time constant of the winding heating estimate, s |
 
 Volatile — back to the firmware defaults on reboot; put tuned values in the firmware.
 
@@ -83,6 +85,15 @@ target 0 and the wheel still, the integrator decays to zero (`drain`): wheels
 on the ground do not keep pushing against each other after a stop. Torque
 mode feeds the target straight to the Iq limit.
 
+**Winding heating.** The firmware keeps the mean square of the phase current
+(d and q) over `heat_tau`, the windings' own thermal time constant. While that
+stays low the Iq limit is `iq_limit`; as it nears `i_cont`² the limit falls,
+and it settles at `i_cont` under a load that lasts (stalled or jammed wheel).
+With the defaults: 5 A is available for about 2 s from cold, then the limit
+slides to 3 A over the next seconds; a mean of 2.2 A or less over 10 s leaves
+the full 5 A. `iq_limit` ≤ `i_cont` switches it off. Telemetry flag bit 6
+tells when the limit is lowered.
+
 ## Telemetry (`0x200+id`, dlc 8)
 
 | bytes | field | scale |
@@ -90,7 +101,7 @@ mode feeds the target straight to the Iq limit.
 | 0–1 | int16 velocity (40 Hz low-pass) | 0.01 rad/s (clamps at ±327.67) |
 | 2–3 | uint16 wheel angle, wraps every 16 turns | 1/4096 turn |
 | 4–5 | int16 Iq (measured, 80 Hz low-pass) | 1 mA |
-| 6 | u8 flags | bit0 enabled, bit1 ready (current sense + encoder + calibration), bit2 watchdog tripped, bit3 fault, bit4 torque mode, bit5 calibrating |
+| 6 | u8 flags | bit0 enabled, bit1 ready (current sense + encoder + calibration), bit2 watchdog tripped, bit3 fault, bit4 torque mode, bit5 calibrating, bit6 Iq limit lowered (windings warm) |
 | 7 | u8 fault | 0 none, 1 encoder, 2 overcurrent, 3 undervoltage, 4 overvoltage, 5 not calibrated, 6 current sense, 7 angle |
 
 A fault switches the gates off and stays until ENABLE. Encoder: no valid

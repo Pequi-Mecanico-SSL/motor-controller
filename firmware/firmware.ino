@@ -19,7 +19,7 @@
 #include "foc.h"
 #include "calib.h"
 
-#define FW_VERSION 9
+#define FW_VERSION 10
 
 // ---- protocol (PROTOCOL.md is the reference) ----
 static const uint16_t ID_ESTOP      = 0x000;
@@ -174,7 +174,8 @@ void sendTelemetry() {
   memcpy(&b[2], &pos, 2);
   memcpy(&b[4], &iq, 2);
   b[6] = (ctl.mode != MODE_IDLE ? 1 : 0) | (initFlags() == 7 ? 2 : 0) | (watchdog_tripped ? 4 : 0) |
-         (ctl.fault ? 8 : 0) | (ctl.mode == MODE_TORQUE ? 0x10 : 0) | (calRunning() ? 0x20 : 0);
+         (ctl.fault ? 8 : 0) | (ctl.mode == MODE_TORQUE ? 0x10 : 0) | (calRunning() ? 0x20 : 0) |
+         (ctl.iq_lim < params[P_IQ_LIMIT] ? 0x40 : 0);
   b[7] = ctl.fault;
   canSend(ID_TLM_BASE + motor_id, b, 8);
 }
@@ -281,6 +282,8 @@ void handleCommand(const CanFrame& f) {
         if (v == v) {  // not NaN
           if (f.buf[1] == P_IQ_LIMIT) v = constrain(v, 0.0f, 10.0f);
           if (f.buf[1] == P_ANGLE_TRIP) v = constrain(v, 0.0f, 10.0f);
+          if (f.buf[1] == P_I_CONT) v = constrain(v, 0.0f, 10.0f);
+          if (f.buf[1] == P_HEAT_TAU) v = constrain(v, 0.0f, 600.0f);
           params[f.buf[1]] = v;
           controlGains();
           scopeTrigger();
