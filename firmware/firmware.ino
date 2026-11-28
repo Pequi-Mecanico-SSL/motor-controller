@@ -19,7 +19,7 @@
 #include "foc.h"
 #include "calib.h"
 
-#define FW_VERSION 11
+#define FW_VERSION 12
 
 // ---- protocol (PROTOCOL.md is the reference) ----
 static const uint16_t ID_ESTOP      = 0x000;
@@ -217,6 +217,7 @@ void sendCalReport() {
     b[1] = (uint8_t)constrain(cal.cog_rms * 1000.0f, 0.0f, 255.0f);         // mA
     b[2] = (uint8_t)constrain(cal.friction * 1000.0f, 0.0f, 255.0f);        // mA
     b[3] = cal.cog_orders;
+    b[4] = (uint8_t)constrain(cal.volt0 * 50.0f, 0.0f, 255.0f);              // 20 mV
     canSend(ID_CAL_BASE + motor_id, b, 8);
     memset(b, 0, 8);
     b[0] = 0x80 | cal.error;
@@ -400,12 +401,83 @@ void handleCan() {
   }
 }
 
+#ifdef BOOT_TRACE
+// Start-up trace build (-DBOOT_TRACE=<pause ms>, `make firmware-trace`). On ID_SCOPE_BASE + id:
+// `01 stage cause boots` = the stage the previous run had reached and what reset it
+// (RCC CSR >> 24), then `02 stage ms` as each stage begins, <pause> after the one before.
+// boottrace.py prints them.
+__attribute__((section(".noinit"))) volatile uint32_t bt_magic, bt_stage, bt_boots;
+static const uint32_t BT_MAGIC = 0x42545243u;
+static bool bt_can = false;
+
+static void bootSend(uint8_t op, uint8_t a, uint8_t b1, uint8_t b2) {
+  uint8_t b[8] = {op, a, b1, b2, 0, 0, 0, 0};
+  canSend(ID_SCOPE_BASE + motor_id, b, 8);
+  uint32_t t0 = micros();
+  while (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) < 3 && micros() - t0 < 3000) {}
+}
+
+static void bootStage(uint8_t s) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < BOOT_TRACE) watchdogFeed();
+  bt_stage = s;
+  if (bt_can) bootSend(0x02, s, (uint8_t)millis(), (uint8_t)(millis() >> 8));
+}
+
+// J3 pins before the encoder SPI takes them: `03 up down` = levels read with pull-up and with
+// pull-down (bit 0 PA15, 1 PB3, 2 PB4), then one stage per pin and output level.
+static void bootPins() {
+  static GPIO_TypeDef* const port[3] = {GPIOA, GPIOB, GPIOB};
+  static const uint16_t pin[3] = {GPIO_PIN_15, GPIO_PIN_3, GPIO_PIN_4};
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  GPIO_InitTypeDef g = {};
+  g.Speed = GPIO_SPEED_FREQ_HIGH;
+  uint8_t level[2] = {0, 0};
+  for (int k = 0; k < 2; k++) {
+    g.Mode = GPIO_MODE_INPUT;
+    g.Pull = k ? GPIO_PULLDOWN : GPIO_PULLUP;
+    for (int i = 0; i < 3; i++) { g.Pin = pin[i]; HAL_GPIO_Init(port[i], &g); }
+    delay(2);
+    for (int i = 0; i < 3; i++) level[k] |= (HAL_GPIO_ReadPin(port[i], pin[i]) == GPIO_PIN_SET) << i;
+  }
+  bootSend(0x03, level[0], level[1], 0);
+  for (int i = 0; i < 3; i++) {
+    g.Pin = pin[i];
+    for (int high = 0; high < 2; high++) {
+      bootStage(0x50 + 2 * i + high);
+      HAL_GPIO_WritePin(port[i], pin[i], high ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      g.Mode = GPIO_MODE_OUTPUT_PP;
+      g.Pull = GPIO_NOPULL;
+      HAL_GPIO_Init(port[i], &g);
+    }
+    bootStage(0x5F);
+    g.Mode = GPIO_MODE_ANALOG;
+    HAL_GPIO_Init(port[i], &g);
+  }
+}
+#define BOOT_STAGE(s) bootStage(s)
+#else
+#define BOOT_STAGE(s)
+#endif
+
 void setup() {
+#ifdef BOOT_TRACE
+  uint8_t bt_prev = bt_magic == BT_MAGIC ? (uint8_t)bt_stage : 0xFE;
+  if (bt_magic != BT_MAGIC) bt_boots = 0;
+  bt_magic = BT_MAGIC;
+  bt_boots = bt_boots + 1;
+  uint8_t bt_cause = RCC->CSR >> 24;
+  RCC->CSR |= RCC_CSR_RMVF;
+  bt_stage = 1;
+#endif
   flashSpeed();
   uid_hash = crc32((const uint8_t*)UID_BASE, 12);
+  BOOT_STAGE(2);
   loadConfig();
   calLoad();
 
+  BOOT_STAGE(3);
   // CAN transceiver on (SHDN is active-high), termination per board role
   pinMode(A_CAN_SHDN, OUTPUT);
   digitalWrite(A_CAN_SHDN, LOW);
@@ -414,19 +486,34 @@ void setup() {
   const uint16_t rx_ids[] = {ID_ESTOP, ID_SETPOINT, ID_FEEDFWD,
                              (uint16_t)(ID_CMD_BASE + motor_id), ID_BCAST};
   canInit(20, rx_ids, 5);  // prescaler 20 = 500 kbit
+#ifdef BOOT_TRACE
+  bt_can = true;
+  bootSend(0x01, bt_prev, bt_cause, (uint8_t)bt_boots);
+#endif
 
+  BOOT_STAGE(4);
   ctl.off_u = ctl.off_v = ctl.off_w = 2530.0f;
   ctl.vbus = 20.0f;
   controlGains();
   cycleCounterInit();
   cordicInit();
+#ifdef BOOT_TRACE
+  bootPins();
+#endif
+  BOOT_STAGE(5);
   encSpiInit(4);
+  BOOT_STAGE(6);
   bemfDivider(true);
+  BOOT_STAGE(7);
   opampInit();
+  BOOT_STAGE(8);
   pwmInit();
+  BOOT_STAGE(9);
   adcInit();
+  BOOT_STAGE(10);
   watchdogInit();
 
+  BOOT_STAGE(11);
   // amplifier offsets settle with the gates off
   uint32_t t0 = millis();
   while (millis() - t0 < 300) watchdogFeed();
@@ -435,6 +522,7 @@ void setup() {
 
   last_rx_ms = millis();
   sendHello();
+  BOOT_STAGE(12);
 }
 
 void loop() {

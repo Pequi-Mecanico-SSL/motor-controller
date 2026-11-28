@@ -7,7 +7,9 @@
 //    commanded angle at every position. The rotor follows the field with a
 //    lag that flips sign with the direction, so the mean of the two runs is
 //    the true alignment; harmonics 1-7 per revolution of the difference are
-//    the encoder's own error (off-centre magnet).
+//    the encoder's own error (off-centre magnet). The sweep's voltage is
+//    found at standstill, as the one that gives CAL_CURRENT: what a voltage
+//    is worth in current near the dead time differs from board to board.
 // 2. Cogging: the current the velocity loop needs to turn slowly, by rotor
 //    position, averaged over both directions (friction cancels). Its
 //    significant harmonics become a feedforward map.
@@ -94,12 +96,17 @@ enum CalStage : uint8_t {
 };
 enum CalError : uint8_t {
   CAL_OK, CAL_ERR_NO_ENCODER, CAL_ERR_NO_MOTION, CAL_ERR_RATIO, CAL_ERR_COVERAGE,
-  CAL_ERR_INCONSISTENT, CAL_ERR_FLASH, CAL_ERR_ABORTED, CAL_ERR_FAULT, CAL_ERR_COG_COVERAGE
+  CAL_ERR_INCONSISTENT, CAL_ERR_FLASH, CAL_ERR_ABORTED, CAL_ERR_FAULT, CAL_ERR_COG_COVERAGE,
+  CAL_ERR_CURRENT
 };
 
 static const float CAL_SPEED = 200.0f;     // sweep: electrical rad/s (25 rad/s at the wheel)
 static const float CAL_ACCEL = 400.0f;     // electrical rad/s^2
-static const float CAL_VOLT0 = 0.6f;       // open loop voltage at standstill [V]
+static const float CAL_CURRENT = 0.5f;     // sweep current, set at standstill [A]
+static const float CAL_VOLT0 = 0.6f;       // standstill voltage the search for it starts from [V]
+static const float CAL_VOLT_MAX = 2.5f;
+static const float CAL_TRIM = 20.0f;       // search rate [V/s per A of error]
+static const uint32_t CAL_ALIGN_MS = 600;  // rotor pulls into the field, voltage settles
 static const uint32_t CAL_SETTLE_MS = 400;
 static const uint32_t CAL_MEASURE_MS = 1010;  // 4 revolutions
 static const float COG_SPEED = 2.0f;       // cogging: wheel rad/s
@@ -124,6 +131,7 @@ struct CalRun {
   uint32_t t0;              // stage start [ms]
   uint32_t last_ms;
   float speed;              // commanded, electrical rad/s
+  float volt0;              // sweep voltage at standstill [V]
   int32_t travel0;
   CalRecord rec;
   // results, for the report
@@ -134,7 +142,7 @@ CalRun cal = {};
 
 static void calSetSpeed(float w_e) {
   cal.speed = w_e;
-  ctl.ol_volt = CAL_VOLT0 + params[P_FLUX] * fabsf(w_e);
+  ctl.ol_volt = cal.volt0 + params[P_FLUX] * fabsf(w_e);
   ctl.ol_step = (int32_t)(w_e * CTRL_DT * RAD_TO_ANGLE);
 }
 
@@ -202,6 +210,7 @@ static void calStart() {
   cal_acc.have_ref = false;
   cal_acc.travel = 0;
   cal.travel0 = 0;
+  cal.volt0 = CAL_VOLT0;
   calSetSpeed(0);
   cal.stage = CAL_SPINUP;
   cal.t0 = cal.last_ms = millis();
@@ -340,8 +349,16 @@ static bool calService() {
   cal.last_ms = now;
   switch (cal.stage) {
     case CAL_SPINUP:
-      if (now - cal.t0 < 300) break;  // rotor pulls into the field first
-      if (cal.speed == 0) cal.travel0 = cal_acc.travel;
+      if (cal.speed == 0) {
+        float i = sqrtf(ctl.id_f * ctl.id_f + ctl.iq_f * ctl.iq_f);
+        if (now - cal.t0 < CAL_ALIGN_MS) {
+          cal.volt0 = constrain(cal.volt0 + CAL_TRIM * (CAL_CURRENT - i) * dt, 0.0f, CAL_VOLT_MAX);
+          calSetSpeed(0);
+          break;
+        }
+        if (fabsf(i - CAL_CURRENT) > 0.2f * CAL_CURRENT) { calStop(CAL_ERR_CURRENT); break; }
+        cal.travel0 = cal_acc.travel;
+      }
       calSetSpeed(min(cal.speed + CAL_ACCEL * dt, CAL_SPEED));
       if (cal.speed >= CAL_SPEED) { cal.stage = CAL_SETTLE_FWD; cal.t0 = now; }
       break;

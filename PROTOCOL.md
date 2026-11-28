@@ -3,7 +3,7 @@
 Classic CAN 2.0A (11-bit IDs) @ 500 kbit/s. All multi-byte values little-endian.
 Motor ids 0–3 (63 = unassigned board, see "Board identity"). Nodes: host = robot
 computer (Orange Pi 4 Pro or Raspberry Pi 4, MCP2515)
-+ 4× B-G431B-ESC1 (`firmware/`, fw 11: AS5047 encoder on SPI, no halls).
++ 4× B-G431B-ESC1 (`firmware/`, fw 12: AS5047 encoder on SPI, no halls).
 
 | ID | dir | payload |
 |---|---|---|
@@ -168,20 +168,22 @@ Belongs to the motor + encoder assembly and is stored on the ESC (flash page
 below the config page, untouched by firmware updates): redo it when an ESC
 moves to another motor or a magnet is re-glued. About 22 s, wheel off the
 ground and free: the rotor turns several revolutions each way at 25 rad/s
-open loop, then 1.2 revolutions each way at 2 rad/s, twice. It finds the encoder's count
+open loop (at the voltage that gives 0.5 A at standstill, found in the first
+0.6 s), then 1.2 revolutions each way at 2 rad/s, twice. It finds the encoder's count
 direction, the electrical zero, the encoder's 1–7× per revolution error
 (off-centre magnet) and the motor's cogging torque map.
 
 | byte0 | frame |
 |---|---|
 | 1–11 | progress: stage (1 spin up, 2–3 forward sweep, 4 reverse, 5–6 reverse sweep, 7 spin down, 8–11 cogging forward/reverse), byte1 = cogging pass |
-| `0x40` | cogging result: byte1 map rms, mA; byte2 friction, mA; byte3 harmonics kept |
+| `0x40` | cogging result: byte1 map rms, mA; byte2 friction, mA; byte3 harmonics kept; byte4 sweep voltage at standstill, 20 mV |
 | `0x80 \| err` | end. byte1 encoder direction (1 = reversed), bytes 2–3 u16 electrical zero (2π/65536), byte4 int8 sweep lag (° el), byte5/6 encoder error at 1×/2× per rev (0.02° mech), byte7 forward/reverse disagreement rms (0.005° mech) |
 
 Errors: 1 no encoder, 2 rotor did not move, 3 encoder travel does not match
 8 pole pairs, 4 positions not covered, 5 forward and reverse sweeps disagree,
 6 flash write failed, 7 aborted (DISABLE/ESTOP, or motor not disabled at the
-start), 8 fault during the run, 9 cogging run did not cover a revolution.
+start), 8 fault during the run, 9 cogging run did not cover a revolution,
+10 sweep current not reached at standstill (motor not connected?).
 After an error in the cogging part the encoder calibration is already stored
 (the motor runs, without cogging compensation).
 

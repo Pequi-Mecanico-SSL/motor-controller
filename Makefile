@@ -2,6 +2,7 @@
 #        | calibration page 0x0801F000 (2 KB, written by the firmware)
 #        | config page 0x0801F800 (2 KB: motor id + termination).
 #   make                     build the firmware and the bootloader
+#   make firmware-trace [PAUSE=<ms>]   firmware reporting its start-up stages (firmware/build-trace)
 #   make install-esc ID=<n> [TERM=1]   SWD: full install of a new/blank board
 #   make flash               SWD-write the firmware (lands at 0x08002000, bootloader untouched)
 #   make bootloader-flash    SWD: unprotect, write bootloader, protect again
@@ -21,6 +22,13 @@ all: bootloader firmware
 firmware:
 	arduino-cli compile -b "$(FQBN)" --build-property build.flash_offset=$(APP_OFFSET) \
 	    --build-property upload.maximum_size=$(APP_LIMIT) --output-dir firmware/build firmware
+
+# firmware with the start-up trace (BOOT_TRACE in firmware.ino): stage and reset cause over CAN
+firmware-trace:
+	arduino-cli compile -b "$(FQBN)" --build-property build.flash_offset=$(APP_OFFSET) \
+	    --build-property upload.maximum_size=$(APP_LIMIT) \
+	    --build-property "compiler.cpp.extra_flags=-DBOOT_TRACE=$(or $(PAUSE),50)" \
+	    --output-dir firmware/build-trace firmware
 
 flash: firmware
 	st-flash --reset --format ihex write firmware/build/firmware.ino.hex
@@ -76,4 +84,4 @@ install-esc: bootloader firmware
 	$(MAKE) bootsel
 	$(MAKE) protect
 
-.PHONY: all firmware flash bootloader bootloader-flash protect unprotect protect-info bootsel boot-info pc install-esc
+.PHONY: all firmware firmware-trace flash bootloader bootloader-flash protect unprotect protect-info bootsel boot-info pc install-esc

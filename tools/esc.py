@@ -42,7 +42,7 @@ CAL_STAGES = ["off", "spin up", "settle fwd", "measure fwd", "reverse", "settle 
               "spin down", "cogging settle fwd", "cogging fwd", "cogging settle rev", "cogging rev", "done"]
 CAL_ERRORS = ["ok", "no encoder", "rotor did not move", "encoder/field ratio is not the pole pairs",
               "positions not covered", "directions disagree", "flash write failed", "aborted", "fault",
-              "cogging run did not cover a revolution"]
+              "cogging run did not cover a revolution", "sweep current not reached (motor connected?)"]
 (OP_STOP, OP_VEL, OP_ENABLE, OP_DISABLE, OP_CURLIM, OP_TELEM, OP_TERM, OP_PING, OP_WATCHDOG,
  OP_PARAM, OP_DIAG, OP_BOOT, OP_CALIBRATE, OP_TORQUE, OP_OPENLOOP) = range(15)
 OP_SCOPE, OP_SCOPE_READ = 0x10, 0x11
@@ -122,7 +122,8 @@ class Esc:
                     f"encoder {'ok' if fl & 4 else 'MISSING'}")
         if base == 0x400 and len(d) == 8:
             if d[0] == 0x40:
-                return f"cogging map: {d[1]} mA rms in {d[3]} harmonics, friction {d[2]} mA"
+                return (f"cogging map: {d[1]} mA rms in {d[3]} harmonics, friction {d[2]} mA" +
+                        (f", sweep voltage {d[4] * 0.02:.2f} V" if d[4] else ""))
             if not d[0] & 0x80:
                 return f"calibration: {CAL_STAGES[d[0]] if d[0] < len(CAL_STAGES) else d[0]}" + (
                     f" (pass {d[1] + 1})" if d[0] >= 8 else "")

@@ -7,7 +7,7 @@ field-oriented control at 25 kHz, commanded over classic CAN by the robot
 computer. The robot side lives in `pequi_ssl_el`
 (`robot_control/can_bridge.py`).
 
-- `firmware/` — the ESC application, fw 11 (Arduino sketch on the STM32duino
+- `firmware/` — the ESC application, fw 12 (Arduino sketch on the STM32duino
   core, used only for startup and HAL)
 - `bootloader/` — CAN bootloader: firmware updates and board identity over the bus
 - `tools/` — host tools, Python standard library only, run on the robot computer
@@ -16,6 +16,7 @@ computer. The robot side lives in `pequi_ssl_el`
   - `canflash.py` — flash over CAN, list the boards on the bus, assign motor ids
   - `install-escs.sh` — install new boards over SWD, one after the other
   - `robotstat.sh` — battery and ESC state of a robot over ssh, safe while its stack runs
+  - `boottrace.py` — decodes the start-up trace of a board that does not come up (below)
 - `PROTOCOL.md` — CAN IDs, opcodes, telemetry, parameters, bootloader protocol
 - `docs/` — encoder wiring drawing and its generator
 
@@ -96,6 +97,18 @@ An interrupted update leaves the ESC in the bootloader, ready for another try.
 A board without an id shows up in `scan` as `--` and stays off ids 0–3 until
 `set-id` assigns one, so swapping or replacing an ESC needs no SWD and no
 rebuild.
+
+A board that keeps restarting, or never says hello, can tell where it stops:
+`make firmware-trace` builds the firmware with a report of every start-up
+stage and of what reset it. Flash `firmware/build-trace/firmware.ino.hex` over
+CAN (a restarting board is caught with `--wait`) and listen:
+
+```sh
+tools/boottrace.py -m 2
+```
+
+The last stage printed before the next `BOOT` line is the one that ends the
+run. The gates stay off, as in the normal firmware.
 
 ## Encoder calibration
 
